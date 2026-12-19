@@ -1,0 +1,73 @@
+{
+  "pipeline": "keeporclear-ocr-cues-v3",
+  "team_benchmark_sha256": "4b935f37f841ab84d3cdc7231353e57c8803866d1ef2998dfe0e68c065f5d599",
+  "candidate_sha256": "a694e1912c5cc5515fabfaa13d24272e6f2ebcf6e381c02ee616faabe4430315",
+  "score": {
+    "n": 57,
+    "correct": 47,
+    "accuracy": 0.8245614035087719,
+    "macro_f1": 0.7407965018852115,
+    "per_class": {
+      "学习与笔记": {
+        "support": 4,
+        "correct": 3,
+        "predicted": 3,
+        "f1": 0.8571428571428571
+      },
+      "电子与电路": {
+        "support": 1,
+        "correct": 1,
+        "predicted": 1,
+        "f1": 1.0
+      },
+      "聊天记录": {
+        "support": 15,
+        "correct": 15,
+        "predicted": 18,
+        "f1": 0.9090909090909091
+      },
+      "订单与交易": {
+        "support": 3,
+        "correct": 1,
+        "predicted": 1,
+        "f1": 0.5
+      },
+      "二维码与条形码": {
+        "support": 0,
+        "correct": 0,
+        "predicted": 0,
+        "f1": 0
+      },
+      "游戏与娱乐": {
+        "support": 4,
+        "correct": 2,
+        "predicted": 3,
+        "f1": 0.5714285714285714
+      },
+      "表情包": {
+        "support": 0,
+        "correct": 0,
+        "predicted": 0,
+        "f1": 0
+      },
+      "文字与资讯": {
+        "support": 13,
+        "correct": 13,
+        "predicted": 18,
+        "f1": 0.8387096774193549
+      },
+      "应用界面": {
+        "support": 5,
+        "correct": 1,
+        "predicted": 1,
+        "f1": 0.3333333333333333
+      },
+      "生活与其他": {
+        "support": 12,
+        "correct": 11,
+        "predicted": 12,
+        "f1": 0.9166666666666666
+      }
+    }
+  }
+}

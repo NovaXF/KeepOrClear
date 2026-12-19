@@ -1,0 +1,7 @@
+Pillow>=13.0.0
+torch>=2.6
+torchvision>=0.21
+matplotlib>=3.9
+transformers==5.27.1
+sentencepiece>=0.2,<0.3
+protobuf>=5,<8
