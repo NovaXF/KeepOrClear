@@ -20,10 +20,10 @@ def dataset(job):
     if job.get('historical'):rows=historical(folder)
     else:
         p=folder/'本轮数据划分.csv'
-        if e.sha(p)!=e.read(folder/'计划.json')['snapshot_sha256']:raise ValueError('留出快照已修改，请重新划分')
+        if e.sha(p)!=e.read(folder/'计划.json')['snapshot_sha256']:raise ValueError('测试集快照已修改，请重新划分')
         rows=[r for r in read_manifest(p) if r['split']=='test']
-        if any(r['label_review']!='confirmed' for r in rows):raise ValueError('留出集含未经人工确认的标签')
-    if not rows or len(set(r['sha256'] for r in rows))!=len(rows):raise ValueError('留出集为空或包含重复图片')
+        if any(r['label_review']!='confirmed' for r in rows):raise ValueError('测试集含未经人工确认的标签')
+    if not rows or len(set(r['sha256'] for r in rows))!=len(rows):raise ValueError('测试集为空或包含重复图片')
     return rows
 
 def load(w):
@@ -36,12 +36,20 @@ def load(w):
     m['order']=[labels.index(k) for k in e.NAMES]
     return m
 
-def historical_features(rows,multi):
+BLOCKS={'full':768,'detail':768,'bars':768,'crops':1536,'alt':768,'ocr':4123}
+TITLES={'full':'整图','detail':'高清','bars':'上下区域','crops':'局部裁剪','alt':'长图适配','ocr':'OCR 文字'}
+def validate_blocks(keys):
+    if not isinstance(keys,list) or 'full' not in keys or keys!=[k for k in BLOCKS if k in keys]:
+        raise ValueError('特征配置不完整或顺序不匹配')
+    return sum(BLOCKS[k] for k in keys)
+
+def visual(rows,keys):
     from PIL import Image,ImageOps
     from round4_model import Features
     import numpy as np
     from torch.nn.functional import normalize
     net=Features(ROOT)
+    print('已加载视觉模型',flush=True)
     def embed(images,size=224):
         arr=np.stack([np.array(im.resize((size,size),Image.Resampling.BICUBIC)) for im in images])
         x=torch.from_numpy(arr).to(net.device).permute(0,3,1,2).float()/127.5-1
@@ -56,28 +64,34 @@ def historical_features(rows,multi):
     for start in range(0,len(rows),12):
         part=rows[start:start+12]
         full=embed([photo(r,500) for r in part])
-        if multi:
+        parts={'full':full}
+        if set(keys)-{'full','ocr'}:
             bars=[];crops=[];small=[];detail=[]
             for r in part:
                 im=photo(r,448)
-                w,h=im.size;strip=max(1,min(h//2,max(1,w//2)))
-                panel=Image.new('RGB',(224,224))
-                for j,y in enumerate([0,h-strip]):
-                    panel.paste(im.crop((0,y,w,y+strip)).resize((224,112),Image.Resampling.BICUBIC),(0,112*j))
-                bars.append(panel)
-                detail.append(im.resize((336,336),Image.Resampling.BICUBIC))
-                im.thumbnail((640,960));small.append(im)
-                w,h=im.size;side=min(w,h)
-                crops.extend([im.crop((0,0,side,side)),im.crop((w-side,h-side,w,h))])
-            alt=net.batch(small)[:,768:]
-            full=torch.cat([full,embed(detail,336)*.55,embed(bars)*.4,embed(crops).reshape(len(part),-1)*.45,alt*.55],1)
-        chunks.append(full)
+                if 'bars' in keys:
+                    w,h=im.size;strip=max(1,min(h//2,max(1,w//2)))
+                    panel=Image.new('RGB',(224,224))
+                    for j,y in enumerate([0,h-strip]):
+                        panel.paste(im.crop((0,y,w,y+strip)).resize((224,112),Image.Resampling.BICUBIC),(0,112*j))
+                    bars.append(panel)
+                if 'detail' in keys:detail.append(im.resize((336,336),Image.Resampling.BICUBIC))
+                im.thumbnail((640,960))
+                if 'alt' in keys:small.append(im)
+                if 'crops' in keys:
+                    w,h=im.size;side=min(w,h)
+                    crops.extend([im.crop((0,0,side,side)),im.crop((w-side,h-side,w,h))])
+            if detail:parts['detail']=embed(detail,336)*.55
+            if bars:parts['bars']=embed(bars)*.4
+            if crops:parts['crops']=embed(crops).reshape(len(part),-1)*.45
+            if small:parts['alt']=net.batch(small)[:,768:]*.55
+        chunks.append(parts)
         print(f'已处理视觉特征 {start+len(part)}/{len(rows)}',flush=True)
-    return torch.cat(chunks)
+    return {k:torch.cat([chunk[k] for chunk in chunks]) for k in chunks[0]}
 
-def text_features(rows,idf):
+def ocr_data(rows):
+    print('开始识别文字',flush=True)
     from lab_ocr import build,extract
-    from torch.nn.functional import normalize
     engine=build()
     tf=torch.zeros(len(rows),4096);cues=[];layout=[]
     for i,r in enumerate(rows):
@@ -85,27 +99,52 @@ def text_features(rows,idf):
         for k,n in data['tokens'].items():tf[i,int(k)]=n
         cues.append(data['cues']);layout.append(data['layout'])
         print(f'已处理 OCR {i+1}/{len(rows)}',flush=True)
-    return torch.cat([normalize(tf.log1p()*idf),torch.tensor(cues)*.7,torch.tensor(layout,dtype=torch.float32)*.3],1)
+    return tf,torch.tensor(cues)*.7,torch.tensor(layout,dtype=torch.float32)*.3
 
-def predict(rows,weights):
+def legacy_head(w):
+    m=load(w)
+    keys=['full'] if w['key']==T09 else list(BLOCKS)
+    order=m['order']
+    head=torch.nn.Linear(validate_blocks(keys),len(e.NAMES))
+    head.load_state_dict(dict(weight=m['W'][:,order].T,bias=m['bias'][order]))
+    head.recipe=dict(ancestor=w['key'],blocks=keys,mean=m['mean'],scale=float(m['scale']),idf=m.get('idf'))
+    return head
+
+def matrices(rows,recipes,train=None):
+    # Reuse the raw views and OCR once per batch, but keep each parent's own transforms.
+    keys={k for rec in recipes if rec for k in rec['blocks']}
+    if not keys:return [e.features(rows)]*len(recipes)
     for r in rows:
         if e.sha(r['path'])!=r['sha256']:raise ValueError('原图变化，请重新生成快照')
-    models={w['key']:load(w) for w in weights}
+    with torch.no_grad():
+        parts=visual(rows,keys)
+        if 'ocr' in keys:tf,cues,layout=ocr_data(rows)
+        native=e.features(rows) if None in recipes else None
+        result=[]
+        for rec in recipes:
+            if rec is None:
+                result.append(native)
+                continue
+            if 'ocr' in rec['blocks']:
+                if 'idf' not in rec:
+                    df=(tf[train]>0).sum(0)
+                    rec['idf']=torch.log((1+len(train))/(1+df))+1
+                words=torch.nn.functional.normalize(tf.log1p()*rec['idf'])
+                parts['ocr']=torch.cat([words,cues,layout],1)*.45
+            x=torch.cat([parts[k] for k in rec['blocks']],1)
+            if 'mean' not in rec:rec['mean']=x[train].mean(0)
+            result.append((x-rec['mean'])*rec['scale'])
+    return result
+
+def predict(rows,weights,origins=None):
+    models={w['key']:e.load_head(w['path'],w['key']) for w in weights}
+    if origins is not None:
+        for key,m in models.items():
+            if m.recipe and m.recipe.get('ancestor') in ARCH:origins[key]=m.recipe['ancestor']
     if not models or len(models)!=len(weights):raise ValueError('请选择不同的权重')
-    result={}
     with torch.inference_mode():
-        if set(models)&set(ARCH):
-            print('正在加载历史模型的 SigLIP 特征提取器',flush=True)
-            features=historical_features(rows,T10 in models)
-            for key in ARCH:
-                if key not in models:continue
-                m=models[key]
-                x=features[:,:768] if key==T09 else torch.cat([features,text_features(rows,m['idf'])*.45],1)
-                logits=((x-m['mean'])*m['scale'])@m['W']+m['bias']
-                result[key]=logits[:,m['order']].argmax(1)
-        if set(models)-set(ARCH):
-            native=e.features(rows)
-            for key in set(models)-set(ARCH):result[key]=models[key](native).argmax(1)
+        xs=matrices(rows,[m.recipe for m in models.values()])
+        result={k:m(x).argmax(1) for (k,m),x in zip(models.items(),xs)}
     for r in rows:
         if e.sha(r['path'])!=r['sha256']:raise ValueError('复测期间原图变化，结果未保存')
     return result
@@ -127,7 +166,8 @@ def run(job):
     y=torch.tensor([e.NAMES.index(annotation_category(r['label'])) for r in rows])
     version=hashlib.sha256(json.dumps(sorted((r['sha256'],annotation_category(r['label'])) for r in rows)).encode()).hexdigest()
     weights=job['weights']
-    results=predict(rows,weights)
+    origins={}
+    results=predict(rows,weights,origins)
     dest=Path(job['out'])
     base=job.get('reference')
     if base and base not in results:raise ValueError('对照不在本轮权重中')
@@ -135,7 +175,7 @@ def run(job):
     for w in weights:
         k=w['key'];p=results[k]
         record=dict(pipeline=e.PIPE,labels=e.NAMES,author=job['author'],date=dest.name,test_version=version,
-                    batch_id=dest.name,known_overlap=overlap(k,rows),model_type=ARCH.get(k,'工作台'),candidate_sha256=k,candidate=e.metrics(p,y),
+                    batch_id=dest.name,ancestor=origins.get(k),known_overlap=overlap(origins.get(k,k),rows),model_type=ARCH.get(k,'工作台'),candidate_sha256=k,candidate=e.metrics(p,y),
                     dataset_kind='历史人工回归' if job.get('historical') else '个人留出',baseline_sha256=None)
         if base and k!=base:
             b=results[base]

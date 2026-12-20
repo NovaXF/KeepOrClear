@@ -20,3 +20,6 @@ team-results/
 *.pth
 *.onnx
 *.safetensors
+
+# Only explicitly published small heads belong in this directory.
+!/team-weights/*.pt

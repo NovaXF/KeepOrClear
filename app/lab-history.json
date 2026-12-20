@@ -1,0 +1,26 @@
+[
+  {
+    "id": "T09",
+    "date": "20261216",
+    "title": "十三分类与人工样本加权",
+    "weights": [
+      "7053aea2fb70d90d91d2ca7c8c876b78bdbc8d3cb8259ae9c53ac08173dc8bed"
+    ],
+    "author": "NovaXi",
+    "result": "68/86",
+    "train": 2101,
+    "summary": "十三分类与人工样本加权"
+  },
+  {
+    "id": "T10",
+    "date": "20261216",
+    "title": "文字与多视图融合",
+    "weights": [
+      "20bc1364a8b45a7dfaa233017cb4ff51c9bfd67e0a0ac7870a7785be6d665fb2"
+    ],
+    "author": "NovaXi",
+    "result": "66/86",
+    "train": 2101,
+    "summary": "文字与多视图融合"
+  }
+]

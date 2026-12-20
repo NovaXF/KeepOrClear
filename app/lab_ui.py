@@ -71,6 +71,8 @@ class Lab(Retest,Compare,Charts):
         self.active_page=''
         self.team_plan=None
         self.build_library()
+        from lab_weights import WeightLibrary
+        self.weight_library=WeightLibrary(self)
         from lab_tree import Overview
         self.overview=Overview(self)
         self.build_prepare()
@@ -125,6 +127,7 @@ class Lab(Retest,Compare,Charts):
             name={'团队看板':'模型对比','发起训练':'准备数据','权重与实验':'模型对比','分析图表':'模型对比'}.get(name,name)
             if name=='训练数据管理':name='准备数据'
             self.active_page=name
+            if name=='权重管理':self.weight_library.refresh()
             if name=='准备数据':self.picker_data.sync()
             if name=='模型对比':self.redraw_compare()
         super().show(name)
@@ -181,12 +184,14 @@ class Lab(Retest,Compare,Charts):
         self.show('模型对比')
         self.reveal_chart(7)
     def help_lab(self):
-        view(self.window,'共享与复测','1   训练数据管理 → 筛选并勾选已确认图片 → 保存并划分。保存后可用于训练或复测。\n\n2   训练完成后选中记录，生成共享 JSON。把 AI复盘模板.md 与摘要给 AI，核实后导入回复。\n\n3   只提交 app/team-results、team-reviews、team-evaluations 中检查过的新增文件。没有自动上传。拉取后工作台自动更新。\n\n4   将队友的 .pt 放进项目 weights 目录即可自动识别，也可手动导入。仅加载可信来源。权重单独私发，private 目录留在本机。\n\n5   复测时选同一基线与同一份个人快照。换人时分别查看各自变化，无法核实是否与作者训练集重叠。\n\n此处使用 13 类 SigLIP 线性分类头。T09、T10 支持同批复测，不作为新版训练起点。', [('打开 AI 模板',lambda:reveal(self.home/'AI复盘模板.md'))])
+        view(self.window,'共享与复测','1   训练数据管理 → 筛选并勾选已确认图片 → 保存并划分。保存后可用于训练或复测。\n\n2   训练完成后选中记录，生成共享 JSON。把 AI复盘模板.md 与摘要给 AI，核实后导入回复。\n\n3   只提交 app/team-results、team-reviews、team-evaluations 中检查过的新增文件。没有自动上传。拉取后工作台自动更新。\n\n4   在「权重管理」同步团队权重。共享前检查模型名、作者和日期。公开仓库中的权重任何人都能下载。仅使用可信来源。\n\n5   复测时选同一基线与同一份个人快照。换人时分别查看各自变化，无法核实是否与作者训练集重叠。\n\n此处使用 13 类 SigLIP 线性分类头。T09、T10 支持同批复测和继承训练。', [('打开 AI 模板',lambda:reveal(self.home/'AI复盘模板.md'))])
     def reload(self,focus=None):
         self.inventory=snapshot(self.home)
         self.runs,self.tests,self.paths,errors=scan(self.home,self.inventory)
         self.archive,old_paths=archives(self.home,self.paths,errors,self.inventory)
         self.examples=examples(self.home,self.archive)
+        for h in ARCH:
+            if h in self.paths:old_paths[h]=self.paths[h]
         for h in old_paths:self.paths.pop(h,None)
         previous=self.history.selection()
         if not focus and self.library.selection():focus=self.library.selection()[0]
@@ -203,7 +208,10 @@ class Lab(Retest,Compare,Charts):
             self.library.insert('','end',iid=k,values=(r['date'][:8],c['method'][:18],r['author'],c['split_counts']['train'],score(r['candidate']),'已有' if h in self.paths else '待索取'))
             if h in self.paths:self.options[f"{h[:12]} · {r['author']} · {c['method'][:14]}"]=h
         known={r['candidate_sha256'] for r,p in self.runs.values()}
-        for h in self.paths.keys()-known:self.options[h[:12]+' · 未同步作者摘要']=h
+        for h in self.paths.keys()-known:
+            item=self.weight_library.metadata(h)
+            title=item.get('name') or '未同步作者摘要'
+            self.options[f"{h[:12]} · {title[:24]}"]=h
         for k,a in sorted(self.archive.items(),key=lambda x:(x[0] in self.examples,x[1]['date'],x[0]),reverse=True):
             if k in self.hidden and not self.expanded:continue
             if k in self.examples:self.records[k]=self.examples[k]
@@ -227,7 +235,6 @@ class Lab(Retest,Compare,Charts):
         if ids:
             k=focus if focus in ids else ids[0]
             self.library.selection_set(k);self.library.see(k)
-        choose(self.parent_box,['从头训练分类层',*self.options])
         self.plans={}
         for p in sorted((self.home/'private/training-plans').glob('*/计划.json'),reverse=True):
             try:
@@ -237,6 +244,7 @@ class Lab(Retest,Compare,Charts):
             except Exception:continue
         self.picker_data.choices(self.plans)
         self.eval_choices(old_paths)
+        choose(self.parent_box,['从头训练分类层',*self.eval_options])
         choose(self.target_box,list(self.eval_options))
         choose(self.base_box,['仅测候选',*self.eval_options])
         choose(self.snap_box,list(self.plans))
@@ -246,6 +254,7 @@ class Lab(Retest,Compare,Charts):
         if previous and previous[0] in self.tests:self.history.selection_set(previous[0])
         self.refresh_colors()
         self.selected()
+        if self.active_page=='权重管理':self.weight_library.refresh()
     def current(self):
         ids=self.library.selection()
         return self.runs[ids[0]][0] if ids and ids[0] in self.runs else None
@@ -290,7 +299,7 @@ class Lab(Retest,Compare,Charts):
             self.notice('已按指纹匹配作者和记录' if match else '尚无作者摘要，请同步记录。使用前会校验格式。')
             if not match:self.show('交叉复测')
         except Exception as e:self.notice(str(e))
-    def option(self,h):return next(k for k,v in self.options.items() if v==h)
+    def option(self,h):return next(k for k,v in self.eval_options.items() if v==h)
     def to_test(self):
         r=self.current()
         self.target_box.set(self.option(r['candidate_sha256']))
@@ -521,8 +530,8 @@ class Lab(Retest,Compare,Charts):
             if Path(out).exists():return self.notice('请使用新文件名，避免覆盖已有清单')
             job.update(out=out,source=str(self.manifest))
         for name in opts:
-            if name in self.options:
-                h=self.options[name];job['weights'].append(dict(key=h,path=str(self.paths[h])))
+            if name in self.eval_options:
+                h=self.eval_options[name];job['weights'].append(dict(key=h,path=str(self.eval_paths[h])))
         path=self.private/'jobs'/(uid+'.json');write(path,job)
         def done():
             if mode=='predict':return self.open_result(job['out'])

@@ -1,12 +1,23 @@
 import json, re, math, hashlib
 from lab_discovery import snapshot,digest
-from lab_engine import PIPE,NAMES,read,sha,write
+from lab_engine import PIPE,FLEX,NAMES,read,sha,write
+def memo_parts(r):
+    memo=r.get('memo')
+    if not isinstance(memo,dict):return None
+    author=memo.get('author')
+    text=memo.get('text')
+    if author!=r.get('author') or not isinstance(text,str) or not text.strip():return None
+    from datetime import datetime
+    try:stamp=datetime.fromisoformat(memo['created_at']).strftime('%Y-%m-%d %H:%M')
+    except (ValueError,TypeError,KeyError):return None
+    return f"{author}  ·  {stamp}",text.strip()
+
 def key(v):
     return isinstance(v,str) and re.fullmatch('[a-f0-9]{64}',v)
 def check(b):
     if not b:raise ValueError('记录缺字段、指标不一致或版本不兼容')
 def validate(r,training):
-    check(r['pipeline']==PIPE and r['labels']==NAMES and key(r['candidate_sha256']) and key(r['test_version']))
+    check(r['pipeline'] in (PIPE,FLEX) and r['labels']==NAMES and key(r['candidate_sha256']) and key(r['test_version']))
     check(all(isinstance(r[k],str) and 0<len(r[k])<=80 for k in ('author','date')))
     for s in [r['candidate']]+([r['baseline']] if r['baseline_sha256'] else []):
         m=s['matrix']
@@ -28,6 +39,10 @@ def validate(r,training):
         check(all(type(c['split_counts'][k])==int and c['split_counts'][k]>0 for k in ('train','val','test')))
         check(c['split_counts']['test']==r['candidate']['n'])
         check(0<len(r['curve'])<=2000 and all(len(t)==3 and all(math.isfinite(x) and 0<=x<1e9 for x in t) for t in r['curve']))
+        if 'accuracy_curve' in r:
+            acc=r['accuracy_curve']
+            check(len(acc)==len(r['curve']) and all(len(t)==3 and t[0]==i+1 and
+                  all(0<=v<=1 for v in t[1:]) for i,t in enumerate(acc)))
         check(type(r['best_step'])==int and 1<=r['best_step']<=len(r['curve']))
     return r
 def review(s,r):
