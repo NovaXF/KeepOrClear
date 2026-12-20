@@ -37,10 +37,15 @@ class Charts:
                     label(x+20,y+16,str(v) if sum(a) else '—',WHITE if ratio>.5 else INK,False,'center')
             return end()
         if mode==5:
-            values=selected['curve'];maximum=max(.01,max(max(t[1:]) for t in values))
-            label(10,18,selected.get('id',selected['candidate_sha256'][:10])+'     蓝色 训练损失    绿色 验证损失    最佳步 '+str(selected['best_step']),GRAY)
-            series=[[v[j] for v in values] for j in (1,2)]
-            xs=[v[0] for v in values]
+            from lab_monitor import plot
+            width=max(700,c.winfo_width()-38)
+            acc=selected.get('accuracy_curve')
+            info=selected.get('id',selected['candidate_sha256'][:10])+'    最佳步 '+str(selected['best_step'])
+            if not acc:info+='    该记录没有逐步准确率'
+            label(10,14,info,GRAY)
+            if acc:plot(c,32,width,206,'准确率',acc,selected['best_step'],True)
+            plot(c,238 if acc else 32,width,206,'损失',selected['curve'],selected['best_step'],False)
+            return end()
         else:
             if mode==4:rows=[r for r in rows if r['candidate_sha256'] in self.models]
             if not rows:label(10,36,'请同步训练摘要以获取训练量。');return end()
@@ -50,9 +55,6 @@ class Charts:
         for i in range(6):
             y=55+50*i;c.create_line(76,y,680,y,fill=LINE)
             label(8,y,f'{maximum*(5-i)/5:.2f}')
-        if mode==5:
-            mark=88+565*(selected['best_step']-min(xs))/max(1,max(xs)-min(xs))
-            c.create_line(mark,55,mark,305,fill=RED,dash=(4,4))
         for j,ys in enumerate(series):
             pts=[];color=[ACCENT,GREEN][j]
             for i,(v,a) in enumerate(zip(ys,xs)):

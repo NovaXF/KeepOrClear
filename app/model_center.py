@@ -80,7 +80,7 @@ class ModelCenter(Lab,Studio):
             self.team_plan=folder
             self.planned_sources=sources
             summary=f"{len(sources)} 个批次 · 纳入 {used}/{plan['input_count']} 张。\n"
-            summary+=f"训练 {counts['train']} · 验证 {counts['val']} · 个人留出 {counts['test']}。"
+            summary+=f"训练 {counts['train']} · 验证 {counts['val']} · 个人测试集 {counts['test']}。"
             if reasons:
                 summary+='\n本轮略过：'+'、'.join(reasons)+'。'
             self.plan_summary.config(text=summary)
@@ -101,7 +101,7 @@ class ModelCenter(Lab,Studio):
         rows=read_manifest(folder/'本轮数据划分.csv')
         tabs=ttk.Notebook(window)
         tabs.pack(fill='both',expand=True,padx=10,pady=10)
-        for split,title in [('train','训练'),('val','验证'),('test','个人留出')]:
+        for split,title in [('train','训练'),('val','验证'),('test','个人测试集')]:
             group=[row for row in rows if row['split']==split]
             frame=ttk.Frame(tabs)
             tabs.add(frame,text=f'{title} {len(group)} 张')
@@ -224,13 +224,21 @@ class ModelCenter(Lab,Studio):
         threading.Thread(target=worker,daemon=True).start()
 
     def poll(self):
+        monitor=getattr(self,'monitor',None)
+        changed=False
         try:
-            while True:
+            for _ in range(100):
                 kind,value=self.events.get_nowait()
                 if kind=='github-login':
                     self.apply_login(value)
                     continue
                 if kind=='line':
+                    if monitor and monitor.active:
+                        changed=True
+                        if value.startswith('@progress '):
+                            monitor.event(json.loads(value[10:]))
+                            continue
+                        monitor.line(value)
                     try:
                         record=json.loads(value)
                         if 'epoch' in record:value=f"第 {record['epoch']} 轮：训练损失 {record['train_loss']:.4f}，验证准确率 {record['val']['accuracy']:.3f}，宏F1 {record['val']['macro_f1']:.3f}"
@@ -248,10 +256,15 @@ class ModelCenter(Lab,Studio):
                         except Exception as exc:
                             self.append(str(exc))
                             self.status.config(text='读取结果失败，请查看运行日志')
-                    if not success:self.show('运行日志')
+                    if monitor and monitor.active:
+                        if kind=='failure':monitor.append(value)
+                        monitor.finish()
+                        self.show('训练进度')
+                    elif not success:self.show('运行日志')
                     if kind=='failure':self.append(value)
         except queue.Empty:pass
-        if self.host.winfo_exists():self.timer=self.host.after(100,self.poll)
+        if changed and monitor.active:monitor.draw()
+        if self.host.winfo_exists():self.timer=self.host.after(65 if monitor and monitor.active else 100,self.poll)
 
     def train(self):
         if not self.available():return
@@ -314,6 +327,9 @@ class ModelCenter(Lab,Studio):
 
     def stop(self):
         if self.busy and self.process:
+            if getattr(self,'monitor',None) and self.monitor.active:
+                self.monitor.stopping=True
+                self.monitor.append('已请求停止训练')
             self.pending=None;self.process.terminate();self.append('已请求停止；请保留日志，未完成的目录不可当作完整实验。')
 
     def close(self):

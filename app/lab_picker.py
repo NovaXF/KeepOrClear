@@ -55,6 +55,9 @@ class Picker:
         self.page=p
         self.loader=None
         self.source_hash=None
+        self.restore_pending=True
+        self.after_save='开始训练'
+        self.last_plan=lab.private/'last-training-plan.json'
         self.source_rows=[]
         self.draft=set()
         self.saved=None
@@ -92,12 +95,13 @@ class Picker:
             field.pack(side='left',padx=4)
             label(self.editor,'%',color=MUTED).pack(side='left',padx=(0,6))
             self.portions.append(field)
-        help_icon(self.editor,'三项合计 100%。按类别和相似图片组尽量接近目标比例。测试集即交叉复测的个人留出集。').pack(side='left')
+        help_icon(self.editor,'三项合计 100%。按类别和相似图片组尽量接近目标比例。交叉复测使用本方案的测试集。').pack(side='left')
         self.save=btn(self.editor,'保存并划分',self.prepare,True,'right')
         self.frozen=tk.Frame(self.actions,bg=WHITE)
         self.summary=label(self.frozen,'',True,GREEN)
         self.summary.pack(side='left')
-        self.next=btn(self.frozen,'下一步 · 设置训练',lambda:lab.show('开始训练'),True,'right')
+        self.next=btn(self.frozen,'前往训练',lambda:lab.show('开始训练'),True,'right')
+        btn(self.frozen,'交叉复测',lambda:lab.show('交叉复测'),side='right')
         btn(self.frozen,'复测勾选项',lab.checked_test,side='right')
         btn(self.frozen,'逐图划分',lab.open_plan,side='right')
         btn(self.frozen,'重新选图',self.new,side='right')
@@ -342,10 +346,38 @@ class Picker:
             self.new()
             self.lab.notice('原方案文件不可用，已返回选图')
 
+    def restore_plan(self):
+        if not self.restore_pending:return
+        self.restore_pending=False
+        if self.saved or self.source_hash is not None or not self.plan_paths:return
+        try:
+            if self.last_plan.exists():
+                saved_id=read(self.last_plan)['folder']
+                key=next((k for k,p in self.plan_paths.items() if p.name==saved_id),None)
+                if not key:
+                    self.lab.ready.config(text='上次方案已移走，请在「训练数据管理」打开其他方案。')
+                    return
+            else:
+                key=next(iter(self.plan_paths))
+            folder=self.plan_paths[key]
+            info=read(folder/'计划.json')
+            active={Path(path) for _,path in self.lab.batches}
+            if active and any(Path(d['path']) not in active for d in info['sources_local']):return
+            self.plan.set(key)
+            self.open_choice(remember=False)
+        except (OSError,ValueError,KeyError,TypeError):
+            self.lab.notice('无法恢复上次方案，请在训练数据管理中重新打开')
+
+    def for_retest(self,target):
+        self.restore_pending=False
+        self.new()
+        self.after_save=target
+        self.lab.show('准备数据')
+
     def clear_plan(self):
         self.lab.team_plan=None
         self.lab.team_train_button.config(state='disabled')
-        self.lab.ready.config(text='先到「训练数据管理」选图并保存方案，或打开已有方案。')
+        self.lab.ready.config(text='暂无方案，请在「训练数据管理」保存并划分。',fg=MUTED)
 
     def sync(self):
         if self.saved:return
@@ -391,7 +423,8 @@ class Picker:
         if blank:self.bulk_select('clear')
         self.grid.focus_set()
 
-    def open_choice(self):
+    def open_choice(self,remember=True):
+        self.restore_pending=False
         choice=self.plan.get()
         folder=self.plan_paths.get(choice)
         self.cancel_drag()
@@ -425,11 +458,19 @@ class Picker:
             line=f"训练 {d['train']}    验证 {d['val']}    测试 {d['test']}"
             self.summary.config(text=line)
             if stale:
+                self.lab.ready.config(text='标注已变化，请在「训练数据管理」重新划分。',fg=RED)
                 self.lab.notice('标注清单已更改或移动，复测仍可使用快照。训练前请重新选图。')
             else:
                 self.lab.team_plan=folder
-                self.lab.ready.config(text=line+'     ·     '+(data.get('name') or folder.name))
-                self.lab.team_train_button.config(state='normal')
+                from datetime import datetime
+                try:when=datetime.strptime(folder.name,'%Y%m%d-%H%M%S-%f').strftime('%Y-%m-%d %H:%M')
+                except ValueError:when=folder.name
+                title=data.get('name') or '已保存方案'
+                self.lab.ready.config(text=f'{title}   ·   {when}      {line}',fg=GREEN)
+                if remember:
+                    try:write(self.last_plan,dict(folder=folder.name))
+                    except OSError:self.lab.notice('本次方案已载入，无法记住下次选择')
+                self.lab.sync_models()
             self.next.config(state='disabled' if stale else 'normal')
             self.lab.snap_box.set(self.plan.get())
         else:
@@ -615,6 +656,7 @@ class Picker:
             request=lab.private/'selections'/(uid+'.json')
             write(request,dict(name=name,ratios=parts,sources=sources))
         except (OSError,ValueError) as exc:return lab.notice(str(exc))
+        target=self.after_save
         revision=self.revision
         settings=(self.name.get(),*[f.get() for f in self.portions])
         def done():
@@ -628,7 +670,10 @@ class Picker:
             labels={'unreadable':'读取失败','unconfirmed':'未确认','blurred':'模糊','duplicate':'重复','benchmark_overlap':'团队对照重合'}
             reasons='、'.join(f'{labels.get(k,k)} {v}' for k,v in data['excluded_counts'].items() if v)
             lab.notice('已保存 · '+name+('    排除 '+reasons if reasons else ''))
-            lab.show('准备数据')
+            self.after_save='开始训练'
+            if not lab.team_plan or lab.active_page not in ('准备数据','模型训练','运行日志'):return
+            if target=='同批复测':lab.checked_test()
+            else:lab.show(target)
         lab.launch([lab.home/'lab_dataset.py',request,folder],done)
 
         if lab.busy:lab.notice('正在去重并检查相似图，完成后将显示实际划分')

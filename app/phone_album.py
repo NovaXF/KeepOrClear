@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
+import json
 import re
 import subprocess
 import tempfile
@@ -276,6 +277,10 @@ def download_selection(source, selection, parent, progress, *, destination=None,
                            group=digest, status='未决定', taken_at=item.taken_at, modified_at=item.modified_at,
                            date_source=item.date_source, source_album=item.album, width=item.width or '', height=item.height or '')
                 model = predictions.get(key, {})
+                if model.get('manual_tags'):
+                    row['tags'] = '；'.join(model['manual_tags'])
+                if model.get('tag_prediction'):
+                    row['tag_prediction'] = json.dumps(model['tag_prediction'],ensure_ascii=False)
                 if 'category' in model:
                     row.update(prediction=model['category'], score=f'{model["score"]:.6f}',
                                prediction_model=model.get('model_version', ''))

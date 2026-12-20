@@ -1,4 +1,5 @@
 """Consumer phone album. Dataset annotation has its own launcher and window."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -13,21 +14,17 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageOps, ImageTk
 
-from album import ANNOTATION_TAGS, display_category as category_title
+from album import compact_model_version, display_category as category_title
+from album_pages import AlbumPages
 from client_services import (
     IO_ERRORS, PRIVATE, analyse_selection, change_trash, coordinates, list_trash,
-    load_json, move_to_trash, photo_key, thumbnail, within_radius, write_json,
+    load_json, move_to_trash, photo_key, photo_tags, thumbnail, within_radius, write_json,
 )
 from phone_album import (PhonePhoto, download_original, download_selection, filtered_photos,
                          original_metadata, phone_index, phone_source, photo_origin, ORIGINS)
 
 
-BG = '#f2f5f2'
-INK = '#162a24'
-MUTED = '#52685f'
-PANEL = '#ffffff'
-GREEN = '#236747'
-GREEN_LIGHT = '#e3f2e8'
+from album_style import PALETTES, apply_palette, ui_font
 
 
 def origin_summary(origins):
@@ -45,7 +42,7 @@ class DownloadJob:
     batch_id: str = field(default_factory=lambda: uuid4().hex)
 
 
-class AlbumClient:
+class AlbumClient(AlbumPages):
     PER_PAGE = 9
 
     def __init__(self, root):
@@ -64,6 +61,12 @@ class AlbumClient:
         self.places = load_json(DATA / 'places.json')
         self.removed = load_json(DATA / 'removed.json')
         settings = load_json(DATA / 'settings.json')
+        self.theme_name = str(settings.get('theme',''))
+        if self.theme_name not in PALETTES:
+            self.theme_name = '海军蓝金'
+        self.colors = PALETTES[self.theme_name]
+        self.scan_stop = Event()
+        self.groups = {}
         remembered = settings.get('download_directory', '')
         options = available_modes()
         self.mode = settings.get('mode')
@@ -82,122 +85,231 @@ class AlbumClient:
         self.poll_id = root.after(75, self.poll)
         root.protocol('WM_DELETE_WINDOW', self.close)
 
-    def label(self, parent, value, *, size=10, bold=False, bg=BG):
-        return tk.Label(parent, text=value, bg=bg, fg=INK if bold else MUTED, anchor='w',
-                        font=('Microsoft YaHei UI', size, 'bold' if bold else 'normal'))
+    def label(self, parent, value, *, size=11, bold=False, bg='Canvas'):
+        role = 'Title' if bold else 'Note'
+        return ttk.Label(parent, text=value, style=f'{bg}{role}.TLabel', anchor='w',
+                         font=ui_font(max(size,10)))
+
+    def open_themes(self):
+        from theme_chooser import ThemeChooser
+        if self.chooser is None:
+            self.chooser = ThemeChooser(self)
+        self.chooser.window.lift()
+        self.chooser.canvas.focus_set()
+
+    def paint_theme_button(self):
+        from PIL import ImageDraw
+        p = self.colors
+        swatch = Image.new('RGB',(32,16),p.rail)
+        draw = ImageDraw.Draw(swatch)
+        draw.rectangle((11,0,21,15),fill=p.accent)
+        draw.rectangle((22,0,31,15),fill=p.highlight)
+        self.theme_icon = ImageTk.PhotoImage(swatch,master=self.root)
+        self.theme_button.configure(text=f'  {self.theme_name}    ›',image=self.theme_icon,compound='left')
+
+    def change_theme(self, event=None, *, save=True):
+        name = self.theme.get()
+        self.theme_name = name
+        self.colors = PALETTES[name]
+        apply_palette(self.root, self.colors)
+        self.paint_navigation()
+        self.paint_theme_button()
+        if hasattr(self,'empty_phone') and self.empty_phone.winfo_exists():
+            self.draw_phone()
+        for path, tile in self.tiles.items():
+            tile.configure(bg=self.colors.stage, fg=self.colors.muted)
+            self.paint_card(tile.master, path in self.selection)
+        # Tk keeps an existing combobox popup alive with its old listbox colors.
+        for field in self.combos:
+            popup = str(field)+'.popdown'
+            if self.root.tk.call('winfo','exists',popup):
+                self.root.tk.call('destroy', popup)
+        if not save:
+            return
+        settings = load_json(DATA/'settings.json')
+        settings['theme'] = name
+        try:
+            write_json(DATA/'settings.json', settings)
+        except OSError:
+            self.status.configure(text='主题已切换，无法保存偏好。')
 
     def build(self):
-        self.root.title('KeepOrClear · 手机相册')
-        self.root.geometry('1310x840')
-        self.root.minsize(1020, 690)
-        self.root.configure(bg=BG)
-        style = ttk.Style(self.root)
-        style.theme_use('clam')
-        style.configure('.', font=('Microsoft YaHei UI', 10))
-        style.configure('TButton', padding=(10, 7), background=PANEL, foreground=INK)
-        style.configure('Album.Primary.TButton', background=GREEN, foreground=PANEL)
-        style.map('Album.Primary.TButton', background=[('disabled', '#a6b9ae'), ('active', '#2a7654')])
-        style.configure('Album.Danger.TButton', foreground='#9d3530')
-
-        header = tk.Frame(self.root, bg=PANEL, padx=24, pady=17)
-        header.pack(fill='x')
-        self.label(header, 'KeepOrClear', size=11, bold=True, bg=PANEL).pack(side='left')
-        self.label(header, '手机相册', size=19, bold=True, bg=PANEL).pack(side='left', padx=(18, 0))
-        self.label(header, '图片来源', bold=True, bg=PANEL).pack(side='left', padx=(24, 6))
-        self.origin = ttk.Combobox(header, values=ORIGINS, state='readonly', width=12)
-        self.origin.current(0)
-        self.origin.pack(side='left')
-        self.origin.bind('<<ComboboxSelected>>', lambda event: self.filter())
-        ttk.Button(header, text='回收区', command=self.open_trash).pack(side='right', padx=(8, 0))
-        ttk.Button(header, text='连接 / 刷新手机', style='Album.Primary.TButton', command=self.load).pack(side='right')
-        from album_modes import open_center
-        self.mode_button = ttk.Button(header, text='AI 模型中心 · '+MODES.get(self.mode, '未安装'),
-                                      command=lambda: open_center(self, DATA/'settings.json'))
-        self.mode_button.pack(side='right', padx=(0, 8))
-        self.connection = self.label(header, '尚未连接手机', bg=PANEL)
-        self.connection.pack(side='right', padx=14)
-
-        body = tk.Frame(self.root, bg=BG, padx=18, pady=16)
-        body.pack(fill='both', expand=True)
-        controls = tk.Frame(body, bg=PANEL, padx=15, pady=15, width=223)
-        controls.pack(side='left', fill='y', padx=(0, 16))
-        self.label(controls, '查找照片', size=15, bold=True, bg=PANEL).pack(fill='x', pady=(0, 12))
-        self.album = self.combo(controls, '相册', ['全部相册'])
-        self.start = self.field(controls, '开始日期 YYYY-MM-DD')
-        self.end = self.field(controls, '结束日期 YYYY-MM-DD')
-        self.capture = tk.BooleanVar(master=self.root)
-        ttk.Checkbutton(controls, text='仅拍摄时间', variable=self.capture, command=self.filter).pack(anchor='w', pady=4)
-        self.place = self.combo(controls, '地点', ['全部地点', *sorted(self.places)])
-        ttk.Button(controls, text='添加地点', command=self.edit_place).pack(fill='x', pady=(3, 2))
-        self.category = self.combo(controls, '模型分类', ['全部分类', *map(category_title, ANNOTATION_TAGS)])
-        filter_buttons = tk.Frame(controls, bg=PANEL)
-        filter_buttons.pack(fill='x', pady=(12, 4))
-        ttk.Button(filter_buttons, text='应用筛选', command=self.filter).pack(side='left', fill='x', expand=True)
-        ttk.Button(filter_buttons, text='清除', command=self.reset_filters).pack(side='left', padx=(4, 0))
-        self.analysis_button = ttk.Button(controls, text='分析所选或当前范围', command=self.analyse)
-        self.analysis_button.pack(fill='x', pady=(1, 4))
-        self.quality_button=ttk.Button(controls,text='筛选疑似废片',command=self.find_blurred)
-        self.quality_button.pack(fill='x',pady=(1,3))
-        hint = self.label(controls, '来源由相册、文件名和已有相机信息推断。地点与分类需先分析。', bg=PANEL)
-        hint.configure(wraplength=177, justify='left');hint.pack(fill='x', pady=(6, 0))
-
-        gallery = tk.Frame(body, bg=BG)
-        gallery.pack(side='left', fill='both', expand=True)
-        heading = tk.Frame(gallery, bg=BG)
-        heading.pack(fill='x', pady=(0, 8))
-        self.section = self.label(heading, '照片', size=18, bold=True)
-        self.section.pack(side='left')
-        self.download_all_button = ttk.Button(heading, text='下载当前筛选全部', command=self.download_all,
-                                              style='Album.Primary.TButton')
-        self.download_all_button.pack(side='right')
-        ttk.Button(heading, text='清空选择', command=self.clear).pack(side='right')
-        ttk.Button(heading, text='选中本页', command=self.select_page).pack(side='right', padx=6)
-        self.clip_button = ttk.Button(heading, text='找连续字幕', width=11, command=self.find_clips)
-        self.clip_button.pack(side='right', padx=4)
-        self.checkin_button=ttk.Button(heading,text='找打卡组',width=10,command=self.find_checkins)
-        self.checkin_button.pack(side='right')
-        self.grid = tk.Frame(gallery, bg=BG)
-        self.grid.pack(fill='both', expand=True)
-        for i in range(3):
-            self.grid.columnconfigure(i, weight=1, uniform='columns')
-            self.grid.rowconfigure(i, weight=1, uniform='rows')
-
-        bottom = tk.Frame(self.root, bg=PANEL, padx=20, pady=10)
-        bottom.pack(fill='x', before=body)
-        self.status = self.label(bottom, '', bg=PANEL)
-        self.status.pack(side='left')
-        self.download_button = ttk.Button(bottom, text='下载已选', command=self.download, style='Album.Primary.TButton')
+        root = self.root
+        root.title('KeepOrClear · 手机相册')
+        root.geometry(f'{min(1310,root.winfo_screenwidth()-40)}x{min(840,root.winfo_screenheight()-84)}')
+        root.minsize(1020, 660)
+        apply_palette(root, self.colors)
+        self.chooser = None
+        self.connecting = False
+        bottom = ttk.Frame(root,padding=(15,10),style='Surface.TFrame')
+        self.download_button = ttk.Button(bottom,text='下载已选',command=lambda:self.request_download(self.download),style='Album.Primary.TButton')
         self.download_button.pack(side='right')
-        self.trash_button = ttk.Button(bottom, text='移入回收区', command=self.trash_selected, style='Album.Danger.TButton')
-        self.trash_button.pack(side='right', padx=8)
-        ttk.Button(bottom, text='下一页', command=lambda: self.turn(1)).pack(side='right')
-        self.page_label = self.label(bottom, '', bg=PANEL)
-        self.page_label.pack(side='right', padx=8)
-        ttk.Button(bottom, text='上一页', command=lambda: self.turn(-1)).pack(side='right')
-        self.pause_button = ttk.Button(bottom, text='暂停下载', command=self.pause_download)
-        self.resume_button = ttk.Button(bottom, text='继续下载', command=self.resume_download)
+        self.trash_button = ttk.Button(bottom,text='移入回收区',command=self.trash_selected,style='Album.Danger.TButton')
+        self.trash_button.pack(side='right',padx=8)
+        self.pause_button = ttk.Button(bottom,text='暂停下载',command=self.pause_download)
+        self.resume_button = ttk.Button(bottom,text='继续下载',command=self.resume_download)
+        self.stop_button = ttk.Button(bottom,text='停止读取',command=self.stop_metadata)
+        self.path_button = ttk.Button(bottom,text='下载目录…',command=self.choose_download_directory)
+        self.path_button.pack(side='right',padx=(4,2))
+        self.status = self.label(bottom,'',bg='Panel')
+        self.status.pack(side='left',fill='x',expand=True)
+        body = ttk.Frame(root,style='Canvas.TFrame',padding=(0,18,18,0))
+        body.pack(fill='both',expand=True)
+        self.body,self.bottom = body,bottom
+        self.build_pages(body,DATA/'settings.json')
+        self.gallery = gallery = ttk.Frame(self.work,style='Canvas.TFrame')
+        gallery.pack(side='left',fill='both',expand=True)
+        self.bar = bar = ttk.Frame(gallery,style='Canvas.TFrame')
+        bar.pack(side='bottom',fill='x',pady=(5,0))
+        self.prev = ttk.Button(bar,style='Bar.TButton',text='上一页',command=lambda:self.turn(-1))
+        self.prev.pack(side='left')
+        self.page_label = self.label(bar,'')
+        self.page_label.pack(side='left',padx=8)
+        self.next = ttk.Button(bar,style='Bar.TButton',text='下一页',command=lambda:self.turn(1))
+        self.next.pack(side='left')
+        self.download_all_button = ttk.Button(bar,style='Bar.TButton',text='下载全部结果',command=lambda:self.request_download(self.download_all))
+        self.download_all_button.pack(side='right')
+        self.clear_button = ttk.Button(bar,style='Bar.TButton',text='清空选择',command=self.clear)
+        self.clear_button.pack(side='right',padx=6)
+        self.page_button = ttk.Button(bar,style='Bar.TButton',text='选中本页',command=self.select_page)
+        self.page_button.pack(side='right')
+        def fit_bar(event):
+            compact = event.width < 690
+            narrow = event.width < 570
+            self.page_button.configure(text='本页全选' if not narrow else '选本页')
+            self.clear_button.configure(text='清空选择' if not narrow else '清空')
+            self.download_all_button.configure(text='下载全部结果' if not narrow else '下载全部')
+            for button in (self.prev,self.next,self.page_button,self.clear_button,self.download_all_button):
+                button.configure(padding=(4 if compact else 10,5))
+            self.prev.configure(text='上页' if compact else '上一页')
+            self.next.configure(text='下页' if compact else '下一页')
+        bar.bind('<Configure>',fit_bar)
+        self.grid = ttk.Frame(gallery,style='Canvas.TFrame')
+        self.grid.pack(fill='both',expand=True)
+        self.grid_rows = self.grid_columns = 3
+        self.grid.bind('<Configure>',self.fit_gallery)
+        self.grid.bind('<Map>',self.fit_gallery)
+        for i in range(3):
+            self.grid.columnconfigure(i,weight=1,uniform='columns')
+            self.grid.rowconfigure(i,weight=1,uniform='rows')
+        self.update_counts(Counter())
+        self.render()
+        def resize(event):
+            if event.widget is not self.root:
+                return
+            width = 228 if event.width>=1190 else 194
+            compact = event.width < 1200 and root.winfo_fpixels('1i')>118
+            if getattr(self,'compact',None)!=compact:
+                self.compact = compact
+                for field,wide,small in ((self.origin,10,8),(self.album,15,10),(self.place,12,9),
+                        (self.weights,25,17),(self.tag_filter,13,10),(self.review,17,15),(self.version_filter,19,12)):
+                    field.configure(width=small if compact else wide)
+                self.date_hint.configure(text='' if compact else 'YYYY-MM-DD')
+            if self.rail.winfo_reqwidth()!=width:
+                self.rail.configure(width=width)
+        root.bind('<Configure>',resize,add='+')
 
-        destination = tk.Frame(self.root, bg=PANEL, padx=20, pady=4)
-        destination.pack(fill='x', before=body)
-        self.label(destination, '下载目录', bold=True, bg=PANEL).pack(side='left', padx=(0, 8))
-        self.destination_entry = ttk.Entry(destination, textvariable=self.download_directory)
-        self.destination_entry.pack(side='left', fill='x', expand=True)
-        ttk.Button(destination, text='浏览…', command=self.choose_download_directory).pack(side='left', padx=(8, 0))
+    def fit_gallery(self,event=None):
+        if not self.visible or not self.grid.winfo_ismapped():
+            return
+        scale = self.root.winfo_fpixels('1i')/96
+        cols = 2 if self.grid.winfo_width()<max(540,450*scale) else 3
+        rows = 2 if self.grid.winfo_height()<max(325,290*scale) else 3
+        if (rows,cols)==(self.grid_rows,self.grid_columns):
+            return
+        first = self.page*self.PER_PAGE
+        self.grid_rows,self.grid_columns = rows,cols
+        self.PER_PAGE = rows*cols
+        self.page = first//self.PER_PAGE
+        for i in range(3):
+            self.grid.columnconfigure(i,weight=int(i<cols),uniform='columns' if i<cols else '')
+            self.grid.rowconfigure(i,weight=int(i<rows),uniform='rows' if i<rows else '')
         self.render()
 
-    def combo(self, parent, caption, options):
-        self.label(parent, caption, bg=PANEL).pack(fill='x', pady=(7, 3))
-        field = ttk.Combobox(parent, values=options, state='readonly', width=18)
-        field.set(options[0]);field.pack(fill='x')
-        field.bind('<<ComboboxSelected>>', lambda _event: self.filter())
+    def field(self,parent):
+        field = ttk.Entry(parent,width=10)
+        field.pack(side='left')
+        field.bind('<Return>',lambda e:self.filter())
         return field
 
-    def field(self, parent, caption):
-        self.label(parent, caption, bg=PANEL).pack(fill='x', pady=(7, 3))
-        field = ttk.Entry(parent, width=18)
-        field.pack(fill='x')
-        field.bind('<Return>', lambda _event: self.filter())
-        return field
+    def stop_metadata(self):
+        self.scan_stop.set()
+        self.stop_button.state(['disabled'])
+        self.status.configure(text='正在停止，等待当前照片读取完成…')
+
+    def read_metadata(self):
+        photos = self.selected_items() or self.visible
+        if self.busy or not photos:
+            return
+        source = self.source
+        pending = [item for item in photos if not {'taken_at','gps','camera'} <= self.result(item).keys()]
+        if not pending:
+            self.status.configure(text='当前范围的照片信息已缓存，可直接筛选。')
+            return
+        if not messagebox.askokcancel('读取时间与位置',
+                f'将从手机临时读取 {len(pending):,} 张原图，跳过已缓存的 {len(photos)-len(pending):,} 张。'
+                '拍摄时间、GPS 和相机信息会保存在本机相册缓存中。可随时停止，不运行模型。',parent=self.root):
+            return
+        self.scan_stop.clear()
+        self.stop_button.state(['!disabled'])
+        self.stop_button.pack(side='right',before=self.status,padx=4)
+
+        def work():
+            records = dict(self.records)
+            count = failed = 0
+            for index,item in enumerate(pending,1):
+                if self.scan_stop.is_set():
+                    break
+                try:
+                    with TemporaryDirectory(prefix='keeporclear-info-') as folder:
+                        path = download_original(source,item,Path(folder))
+                        with Image.open(path) as image:
+                            taken,gps,camera = original_metadata(image)
+                    key = photo_key(source.serial,item)
+                    records[key] = dict(records.get(key,{}),taken_at=taken,gps=gps,camera=camera)
+                    count += 1
+                except IO_ERRORS:
+                    failed += 1
+                self.progress('读取信息',index,len(pending),failed)
+            write_json(DATA/'analysis.json',records)
+            return records,count,failed
+
+        def done(result):
+            self.records,count,failed = result
+            self.filter()
+            state = '已停止' if self.scan_stop.is_set() else '读取完成'
+            self.status.configure(text=f'{state} · 新增 {count} 张 · 失败 {failed} 张 · 未处理 {len(pending)-count-failed} 张')
+
+        self.run(work,done,'正在读取时间与位置…')
+
+    def select_group(self,item):
+        members = self.groups.get(item.path,())
+        self.selection.update(members)
+        self.render()
+
+    def paint_card(self,frame,selected):
+        p = self.colors
+        bg = 'Selected' if selected else 'Panel'
+        frame.configure(bg=p.selected if selected else p.panel,
+                        highlightbackground=p.outline if selected else p.border)
+        # Do not retain child references on the frame after Tk destroys it.
+        for child in frame.winfo_children():
+            if isinstance(child,ttk.Checkbutton):
+                child.configure(style=bg+'.TCheckbutton')
+            elif isinstance(child,ttk.Label):
+                child.configure(style=bg+'Note.TLabel')
+
+    def fit_image(self,tile):
+        if not hasattr(tile,'original'):
+            return
+        size = (tile.winfo_width(),tile.winfo_height())
+        if min(size)<2 or getattr(tile,'last_size',None)==size:
+            return
+        tile.last_size = size
+        pixels = tile.original.copy()
+        pixels.thumbnail(size)
+        tile.image = ImageTk.PhotoImage(pixels,master=self.root)
+        tile.configure(image=tile.image,text='')
 
     def close(self):
         if self.busy:
@@ -206,7 +318,15 @@ class AlbumClient:
         self.closed = True
         self.root.after_cancel(self.poll_id)
         self.thumbnails.shutdown(wait=False, cancel_futures=True)
+        if self.chooser:
+            self.chooser.finish()
+        self.tiles.clear()
+        self.icons.clear()
+        self.root.album_images.clear()
         self.root.destroy()
+        # Release retired Tcl references on the UI thread before another session starts.
+        import gc
+        gc.collect()
 
     def run(self, action, done, message):
         if self.busy or self.closed:
@@ -214,11 +334,13 @@ class AlbumClient:
         self.busy = True
         self.update_status()
         self.status.configure(text=message)
+        if self.active_page==4:
+            self.settings_feedback.configure(text='' if self.connecting else message)
 
         def worker():
             try:
                 self.events.put(('done', done, action()))
-            except IO_ERRORS + (ImportError,) as error:
+            except Exception as error:
                 self.events.put(('error', None, str(error)))
 
         Thread(target=worker, daemon=True).start()
@@ -231,12 +353,17 @@ class AlbumClient:
                     generation, path, image = data
                     if generation == self.generation and path in self.tiles:
                         label = self.tiles[path]
-                        picture = ImageTk.PhotoImage(image, master=self.root)
-                        label.image = picture
-                        label.configure(image=picture, text='')
+                        if image is None:
+                            label.configure(text='预览失败 · 点击查看原图')
+                            continue
+                        label.original = image
+                        self.fit_image(label)
                 elif action == 'progress':
                     self.status.configure(text=data)
                 else:
+                    self.stop_button.pack_forget()
+                    was_connecting = self.connecting
+                    self.connecting = False
                     self.busy = False
                     self.update_status()
                     if action == 'done':
@@ -245,11 +372,20 @@ class AlbumClient:
                         self.current_download = None
                         self.update_status()
                         self.status.configure(text=data)
+                        if was_connecting:
+                            self.connection.configure(text='连接失败 · '+data)
+                        elif self.active_page==4:
+                            self.settings_feedback.configure(text=data)
         except Empty:
             pass
         self.poll_id = self.root.after(75, self.poll)
 
     def load(self):
+        if self.busy:
+            return
+        self.connecting = True
+        self.connection.configure(text='正在读取手机相册…')
+
         def fetch():
             source = phone_source()
             return source, phone_index(source), list_trash(source)
@@ -260,8 +396,12 @@ class AlbumClient:
             self.album.configure(values=['全部相册', *sorted({p.album for p in self.items})])
             if self.album.get() not in self.album['values']:
                 self.album.set('全部相册')
+            self.connecting = False
+            self.connect_button.configure(text='刷新手机')
             self.connection.configure(text=f'手机已连接 · {len(self.items):,} 张')
             self.filter()
+            if self.active_page==4:
+                self.switch_page(0)
 
         self.run(fetch, done, '正在读取手机相册…')
 
@@ -340,6 +480,7 @@ class AlbumClient:
         def done(result):
             groups,failed=result
             if groups:
+                self.groups = {k:group for group,_ in groups for k in group}
                 self.checkin_positions={k:f'疑似打卡 {n}组 · 跨{days}天' for n,(group,days) in enumerate(groups,1) for k in group}
                 self.visible=[photos[k] for k in self.checkin_positions]
                 self.selection.clear()
@@ -387,6 +528,7 @@ class AlbumClient:
         def done(result):
             (chains, lines), failed = result
             if chains:
+                self.groups = {k:chain for chain in chains for k in chain}
                 self.clip_positions = {key:f'第{i}组 · {j}/{len(chain)}' for i,chain in enumerate(chains,1)
                                        for j,key in enumerate(chain,1)}
                 for chain in chains:
@@ -401,8 +543,9 @@ class AlbumClient:
         self.run(work,done,'正在比较截图和识别底部字幕…')
 
     def filter(self):
+        self.groups.clear()
         self.quality_hints.clear()
-        self.quality_button.configure(text='筛选疑似废片')
+        self.quality_button.configure(text='找疑似废片')
         self.checkin_positions.clear()
         self.checkin_button.configure(text='找打卡组')
         self.clip_positions.clear()
@@ -412,6 +555,7 @@ class AlbumClient:
             scope = self.date_scope()
         except ValueError:
             self.visible = []
+            self.update_counts(Counter())
             self.selection.clear()
             self.page = 0
             self.render()
@@ -419,22 +563,48 @@ class AlbumClient:
             return
         place = self.places.get(self.place.get())
         category = self.category.get()
+        review = self.review.get()
+        tag = self.tag_filter.get()
+        versions = sorted({compact_model_version(self.result(p).get('model_version',''))
+                           for p in self.items if self.result(p).get('model_version')})
+        self.version_filter.configure(values=['全部权重',*versions])
+        if self.version_filter.get() not in self.version_filter['values']:
+            self.version_filter.current(0)
+        version = self.version_filter.get()
+        counts = Counter()
         self.visible = []
         for item in scope:
             meta = self.result(item)
             if place and not within_radius(meta.get('gps'), place):
                 continue
-            if category != '全部分类' and category_title(meta.get('category')) != category_title(category):
+            if version != '全部权重' and compact_model_version(meta.get('model_version','')) != version:
                 continue
-            self.visible.append(item)
+            tags = photo_tags(meta)
+            if tag != '全部标签' and not (tag in tags or (tag=='有标签' and tags) or (tag=='无标签' and not tags)):
+                continue
+            if review == '尚未分类' and meta.get('category'):
+                continue
+            if review == '已有分类' and not meta.get('category'):
+                continue
+            if review == '模型分数低于 0.80' and not (isinstance(meta.get('score'),(int,float)) and meta['score'] < .8):
+                continue
+            if review == '有位置信息' and not meta.get('gps'):
+                continue
+            counts['全部分类'] += 1
+            title = category_title(meta.get('category'))
+            if title:
+                counts[title] += 1
+            if category == '全部分类' or title == category_title(category):
+                self.visible.append(item)
+        self.update_counts(counts)
         self.selection.intersection_update(item.path for item in self.visible)
         self.page = 0
         self.render()
         if (place or category != '全部分类') and not self.visible and scope:
-            self.status.configure(text='当前无匹配结果。可以先分析照片，再按地点或模型分类筛选。')
+            self.status.configure(text='当前无匹配结果。可先重置筛选，再读取位置信息或进行模型分类。')
 
     def reset_filters(self):
-        for control in (self.origin, self.album, self.place, self.category):
+        for control in (self.origin, self.album, self.place, self.category, self.review, self.tag_filter, self.version_filter):
             control.current(0)
         for date_field in (self.start, self.end):
             date_field.delete(0, 'end')
@@ -453,51 +623,99 @@ class AlbumClient:
         self.tiles.clear()
         for child in self.grid.winfo_children():
             child.destroy()
+        self.grid.configure(style='Canvas.TFrame' if self.visible else 'Photo.TFrame')
+        if self.visible and self.grid.winfo_ismapped():
+            self.grid.after_idle(self.fit_gallery)
         if not self.visible:
             message = '连接手机后即可浏览照片' if self.source is None else '当前筛选没有照片'
-            self.label(self.grid, message, size=14, bold=True).grid(row=0, column=0, columnspan=3, pady=35)
+            if self.source is None and self.active_page == 1:
+                message = '选择权重后，连接手机开始分类'
+            empty = ttk.Frame(self.grid,style="Gallery.TFrame")
+            empty.grid(row=0,column=0,columnspan=3,rowspan=3)
+            if self.active_page == 0 and self.source is None:
+                self.empty_phone = ttk.Label(empty,style="GalleryNote.TLabel")
+                self.empty_phone.pack(pady=(0,10))
+                self.draw_phone()
+            self.label(empty,message,size=16,bold=True,bg='Gallery').pack()
+            help_text = ('在设置中连接安卓手机，即可按时间、相册和地点整理照片。' if self.source is None
+                         else '请检查日期范围，或重置筛选后读取位置、分析分类。')
+            self.label(empty,help_text,bg='Gallery',size=11).pack(pady=(7,18))
+            if self.source is None:
+                ttk.Button(empty,text='前往设置',command=lambda:self.switch_page(4),
+                           style='Gallery.Album.Primary.TButton',padding=(22,9)).pack()
+            else:
+                ttk.Button(empty,style='Gallery.TButton',text='清除筛选',command=self.reset_filters).pack()
         for index, item in enumerate(self.page_items()):
             self.card(index, item)
         self.update_status()
 
+    def draw_phone(self):
+        from album_chrome import album_art
+        album_art(self.empty_phone,self.colors)
+
     def card(self, index, item):
         selected = item.path in self.selection
-        bg = GREEN_LIGHT if selected else PANEL
-        frame = tk.Frame(self.grid, bg=bg, padx=8, pady=6, highlightthickness=1,
-                         highlightbackground=GREEN if selected else '#d9e4dc')
-        frame.grid(row=index//3, column=index%3, padx=4, pady=4, sticky='nsew')
-        flag = tk.BooleanVar(master=self.root, value=selected)
-        tick = ttk.Checkbutton(frame, text=item.display_date[:10] or '日期未知', variable=flag,
-                               command=lambda: self.set_selected(item, flag.get(), frame))
-        tick.pack(anchor='w', fill='x')
-        tile = tk.Label(frame, text='预览', background='#dce7df', foreground=MUTED, cursor='hand2')
-        tile.pack(fill='both', expand=True, pady=4)
-        tile.bind('<Button-1>', lambda _event:self.preview(item))
-        self.tiles[item.path] = tile
+        frame = tk.Frame(self.grid,padx=6,pady=3,highlightthickness=1)
+        frame.grid(row=index//self.grid_columns,column=index%self.grid_columns,padx=3,pady=3,sticky='nsew')
+        frame.pack_propagate(False)
+        flag = tk.BooleanVar(master=self.root,value=selected)
+        if item.path in self.groups:
+            ttk.Button(frame,text='选整组',padding=2,command=lambda:self.select_group(item)).pack(anchor='e',side='right')
+        caption = item.display_date[:10] or '日期未知'
+        if item.path not in self.groups:
+            caption += '   '+item.name
+        tick = ttk.Checkbutton(frame,text=caption,variable=flag,
+                                     command=lambda:self.set_selected(item,flag.get(),frame))
+        tick.pack(fill='x')
         meta = self.result(item)
-        name = item.name if len(item.name)<=31 else item.name[:28]+'…'
-        self.label(frame, name, size=9, bold=True, bg=bg).pack(fill='x')
-        subtitle = photo_origin(item.path, meta.get('camera')) + ' · ' + (category_title(meta.get('category')) or item.album)
-        if meta.get('stage') in MODES:
-            subtitle += ' · ' + MODES[meta['stage']]
-        if meta.get('gps'):
-            subtitle += ' · 有位置'
+        origin = photo_origin(item.path,meta.get('camera'))
+        category = category_title(meta.get('category')) or item.album
+        subtitle = f'{origin} · {category}' + (' · GPS' if meta.get('gps') else '')
+        tags = photo_tags(meta)
+        if tags:
+            subtitle = category+' · '+' / '.join(tags)
         if item.path in self.quality_hints:
-            subtitle='疑似废片 · '+self.quality_hints[item.path]
+            subtitle = '疑似废片 · '+self.quality_hints[item.path]
         elif item.path in self.checkin_positions:
-            subtitle=self.checkin_positions[item.path]
+            subtitle = self.checkin_positions[item.path]
         elif item.path in self.clip_positions:
-            subtitle = self.clip_positions[item.path]+' · 疑似连续字幕'
-        self.label(frame, subtitle, size=8, bg=bg).pack(fill='x')
-        generation, source = self.generation, self.source
+            subtitle = self.clip_positions[item.path]+' · 连续字幕'
+        note = self.label(frame,subtitle,size=10)
+        note.pack(side='bottom',fill='x')
+        def fit_caption(event):
+            # Leave room for the checkbox and elide long names on compact tiles.
+            measure = lambda text: int(note.tk.call('font','measure',note['font'],text))
+            def shorten(text,width):
+                if measure(text)<=width:
+                    return text
+                low,high = 0,len(text)
+                while low<high:
+                    mid = (low+high+1)//2
+                    if measure(text[:mid]+'…')<=width:
+                        low = mid
+                    else:
+                        high = mid-1
+                return text[:low]+'…'
+            note.configure(text=shorten(subtitle,event.width-4))
+            tick.configure(text=shorten(caption,event.width-26))
+        note.bind('<Configure>',fit_caption)
+        self.paint_card(frame,selected)
+        tile = tk.Label(frame,font=ui_font(),text='读取中…',bg=self.colors.stage,fg=self.colors.muted,cursor='hand2',bd=0,padx=0,pady=0)
+        tile.pack(fill='both',expand=True,pady=2)
+        tile.bind('<Configure>',lambda e:self.fit_image(tile))
+        tile.bind('<Button-1>',lambda e:self.preview(item))
+        tile.bind('<Enter>',lambda e:frame.configure(highlightbackground=self.colors.outline))
+        tile.bind('<Leave>',lambda e:self.paint_card(frame,flag.get()))
+        self.tiles[item.path] = tile
+        generation, source, events = self.generation, self.source, self.events
 
         def load_image():
             try:
                 image = thumbnail(source, item, DATA/'thumbnails')
-                image.thumbnail((235, 132))
-                self.events.put(('tile', None, (generation, item.path, image)))
+                image.thumbnail((480, 320))
+                events.put(('tile', None, (generation, item.path, image)))
             except IO_ERRORS:
-                pass
+                events.put(('tile',None,(generation,item.path,None)))
 
         self.futures.append(self.thumbnails.submit(load_image))
 
@@ -506,7 +724,7 @@ class AlbumClient:
             self.selection.add(item.path)
         else:
             self.selection.discard(item.path)
-        frame.configure(highlightbackground=GREEN if selected else '#d9e4dc')
+        self.paint_card(frame,selected)
         self.update_status()
 
     def clear(self):
@@ -528,27 +746,58 @@ class AlbumClient:
         return [item for item in self.visible if item.path in self.selection]
 
     def update_status(self):
+        self.arrange_workspace()
         pages = max(1,(len(self.visible)+self.PER_PAGE-1)//self.PER_PAGE)
         self.page_label.configure(text=f'{self.page+1} / {pages}')
-        self.section.configure(text=f'{self.origin.get()} · {len(self.visible):,}')
+        label = ('连续字幕' if self.clip_positions else '打卡组' if self.checkin_positions
+                 else '疑似废片' if self.quality_hints else self.origin.get())
+        section = f'{label} · {len(self.visible):,} 张' if self.source else '未连接手机'
+        self.section.configure(text='' if self.active_page==4 else section)
+        filters = [box.get() for box in (self.album,self.place,self.category,self.review,self.tag_filter,self.version_filter)
+                   if box.current()!=0]
+        if self.start.get() or self.end.get():
+            filters.append((self.start.get() or '不限')+' 至 '+(self.end.get() or '不限'))
+        if self.capture.get():
+            filters.append('仅拍摄时间')
+        self.summary.configure(text='' if self.active_page==4 else '  /  '.join(filters))
+        scope = f'已选 {len(self.selection)} 张' if self.selection else f'当前范围 {len(self.visible)} 张'
+        detail = ('十三分类 · 实验权重 · '+self.custom.name) if self.custom else ('七分类' if self.mode=='legacy' else '十二分类')
+        self.weight_hint.configure(text=f'{detail}    |    {scope}    |    先分类，再按主类识别细标签')
+        self.edit_tags_button.state(['!disabled'] if self.selection and not self.busy else ['disabled'])
+        self.tag_button.state(['!disabled'] if self.visible and not self.busy else ['disabled'])
+        for button in self.nav:
+            button.state(['disabled'] if self.busy else ['!disabled'])
         enabled = bool(self.selection and not self.busy)
         for button in (self.download_button, self.trash_button):
             button.state(['!disabled'] if enabled else ['disabled'])
-        self.analysis_button.state(['!disabled'] if self.items and not self.busy else ['disabled'])
-        self.download_all_button.state(['!disabled'] if self.visible and not self.busy else ['disabled'])
+        self.prev.state(['!disabled'] if self.page else ['disabled'])
+        self.next.state(['!disabled'] if self.page+1 < pages else ['disabled'])
+        self.clear_button.state(['!disabled'] if self.selection else ['disabled'])
+        self.connect_button.state(['disabled'] if self.busy else ['!disabled'])
+        self.path_button.state(['disabled'] if self.busy else ['!disabled'])
+        self.weights.state(['disabled'] if self.busy else ['!disabled'])
+        self.browse_button.state(['disabled'] if self.busy else ['!disabled'])
+        self.recycle.state(['!disabled'] if self.source and not self.busy else ['disabled'])
+        ready = bool(self.visible and not self.busy)
+        for button in (self.metadata_button,self.analysis_button,self.download_all_button,self.page_button):
+            button.state(['!disabled'] if ready else ['disabled'])
+        for button,active in ((self.clip_button,self.clip_positions),(self.checkin_button,self.checkin_positions),
+                              (self.quality_button,self.quality_hints)):
+            button.state(['!disabled'] if ready and (active or not (self.groups or self.quality_hints)) else ['disabled'])
         if self.current_download:
             self.resume_button.pack_forget()
-            self.pause_button.pack(side='right', padx=5)
+            self.pause_button.pack(side='right', before=self.status, padx=5)
             self.pause_button.state(['disabled'] if self.current_download.stop.is_set() else ['!disabled'])
         else:
             self.pause_button.pack_forget()
             if self.pending_download:
-                self.resume_button.pack(side='right', padx=5)
+                self.resume_button.pack(side='right', before=self.status, padx=5)
                 self.resume_button.state(['disabled'] if self.busy else ['!disabled'])
             else:
                 self.resume_button.pack_forget()
         if not self.busy:
-            self.status.configure(text=f'已选 {len(self.selection):,} 张')
+            size = sum(item.size for item in self.selected_items()) if self.selection else 0
+            self.status.configure(text=f'已选 {len(self.selection):,} 张' + (f' · 约 {size/2**20:.1f} MB' if size else ''))
 
     def progress(self, verb, index, total, failures):
         if index % 5 == 0 or index == total:
@@ -557,15 +806,11 @@ class AlbumClient:
     def analyse(self):
         if self.busy or not self.source:
             return
-        try:
-            items = self.selected_items() or (self.visible if self.quality_hints or self.clip_positions or self.checkin_positions else self.date_scope())
-        except ValueError:
-            self.filter()
-            return
+        items = self.selected_items() or self.visible
         if not items:
             return
-        mode = self.mode
-        if not messagebox.askokcancel('分析手机照片', f'{MODES.get(mode, "默认")}模式 · 将读取 {len(items):,} 张照片，在电脑上识别模型分类和 GPS。', parent=self.root):
+        mode = self.custom or self.mode
+        if not messagebox.askokcancel('分析手机照片', f'{self.weights.get()} · 将读取 {len(items):,} 张照片，在本机识别分类和 GPS。会更新这些照片的旧分类，主类改变时清除旧标签建议，保留手动标签。', parent=self.root):
             return
         source, previous = self.source, self.records
         start = perf_counter()
@@ -577,13 +822,22 @@ class AlbumClient:
 
         def done(result):
             self.records, count, failures = result
+            if self.review.get() == '尚未分类' and count:
+                self.review.current(0)
             self.filter()
+            self.switch_page(2)
             elapsed = max(perf_counter()-start, .001)
             cached = len(items)-count-failures
             speed = f' · 含传输 {60*count/elapsed:.0f} 张/分钟' if count else ''
             self.status.configure(text=f'分析 {count} 张 · 缓存 {cached} 张 · 失败 {failures} 张{speed}')
 
         self.run(work, done, '正在准备本机模型…')
+
+    def request_download(self,action):
+        if not self.download_directory.get().strip():
+            self.choose_download_directory()
+        if self.download_directory.get().strip():
+            action()
 
     def download(self):
         self.start_download(self.selected_items())
@@ -598,6 +852,25 @@ class AlbumClient:
         directory = filedialog.askdirectory(parent=self.root, title='选择原图和清单的保存目录', **options)
         if directory:
             self.download_directory.set(directory)
+            self.save_folder()
+
+    def save_folder(self):
+        value = self.download_directory.get().strip().strip('"')
+        folder = Path(value)
+        if value and (not folder.is_absolute() or not folder.parent.is_dir()
+                      or (folder.exists() and not folder.is_dir())):
+            self.settings_feedback.configure(text='请选择可用的下载文件夹。')
+            return
+        settings = load_json(DATA/'settings.json')
+        settings['download_directory'] = value
+        try:
+            write_json(DATA/'settings.json',settings)
+        except OSError as error:
+            self.settings_feedback.configure(text=f'无法保存目录 · {error}')
+            return
+        self.settings_feedback.configure(text='已保存下载目录。' if value else '已清除默认下载目录。')
+        if self.active_page!=4:
+            self.status.configure(text=f'下载目录 · {value}')
 
     def start_download(self, selection):
         items = tuple(selection)
@@ -606,12 +879,16 @@ class AlbumClient:
         value = self.download_directory.get().strip().strip('"')
         directory = Path(value)
         if not value or not directory.is_absolute():
+            self.switch_page(4)
             self.destination_entry.focus_set()
             self.status.configure(text='请填写下载目录的完整路径，或点击“浏览”。')
+            self.settings_feedback.configure(text='请填写下载目录的完整路径，或点击「选择文件夹」。')
             return
         if not directory.parent.is_dir() or (directory.exists() and not directory.is_dir()):
+            self.switch_page(4)
             self.destination_entry.focus_set()
             self.status.configure(text='下载目录不可用。请浏览选择目录，或填写已有目录下的新文件夹。')
+            self.settings_feedback.configure(text='下载目录不可用，请选择已有目录或其下的新文件夹。')
             return
         if any((directory / name).exists() for name in ('manifest.csv', '.keeporclear-download')):
             self.status.configure(text='目录里已有清单或下载批次。请选择另一目录，或继续当前批次。')
@@ -684,6 +961,9 @@ class AlbumClient:
         km = simpledialog.askfloat('地点范围', '筛选该地点周围多少公里？', initialvalue=1, minvalue=0.01, parent=self.root)
         if km is None:
             return
+        if name.strip() in self.places and not messagebox.askokcancel(
+                '更新地点', f'将替换“{name.strip()}”的坐标和范围。原设置会被覆盖。',default='cancel',parent=self.root):
+            return
         self.places[name.strip()] = {'lat':lat,'lon':lon,'km':km}
         write_json(DATA/'places.json', self.places)
         self.place.configure(values=['全部地点', *sorted(self.places)])
@@ -693,6 +973,7 @@ class AlbumClient:
         if self.busy:
             return
         source = self.source
+        preview_size = (790, max(220,self.root.winfo_screenheight()-385))
 
         def work():
             with TemporaryDirectory(prefix='keeporclear-view-') as folder:
@@ -701,29 +982,60 @@ class AlbumClient:
                     meta = original_metadata(photo)
                     photo.draft('RGB', (790, 590))
                     pixels = ImageOps.exif_transpose(photo).convert('RGB')
-                    pixels.thumbnail((790, 560))
+                    pixels.thumbnail(preview_size)
                     return pixels, meta
 
         def done(result):
             pixels, (taken, gps, camera) = result
+            passage = self.clip_text.get(item.path)
             key = photo_key(source.serial, item)
             meta = self.records.setdefault(key, {})
             previous = photo_origin(item.path, meta.get('camera'))
+            changed = taken != meta.get('taken_at','') or gps != meta.get('gps','')
             meta.update(taken_at=taken, gps=gps, camera=camera)
-            write_json(DATA/'analysis.json', self.records)
+            try:
+                write_json(DATA/'analysis.json', self.records)
+            except OSError:
+                self.status.configure(text='无法保存照片信息，本次仍可预览。')
             origin = photo_origin(item.path, camera)
-            if origin != previous:
+            if origin != previous or (changed and not (self.groups or self.quality_hints)):
+                page = self.page
                 self.filter()
+                self.turn(page)
             window=tk.Toplevel(self.root)
             window.title(f'{origin} · {item.name}')
-            if item.path in self.clip_text:
-                ttk.Label(window,text='本组字幕（自动识别）  '+self.clip_text[item.path],wraplength=730).pack(padx=12,pady=6)
+            window.minsize(430,200)
+            window.configure(bg=self.colors.panel)
+            if passage:
+                def copy():
+                    window.clipboard_clear()
+                    window.clipboard_append(passage)
+                    copy_button.configure(text='已复制')
+                copy_button = ttk.Button(window,text='复制整组字幕',command=copy)
+                copy_button.pack(side='bottom',pady=4)
+                lines = tk.Text(window,width=65,height=3,wrap='char',bg=self.colors.field,fg=self.colors.ink)
+                lines.insert('1.0',passage)
+                lines.configure(state='disabled')
+                lines.pack(side='bottom',fill='x',padx=12)
+            score = meta.get('score')
+            detail = category_title(meta.get('category')) or '尚未分类'
+            if isinstance(score,(int,float)):
+                detail += f' · 模型分数 {score:.3f}'
+            if meta.get('model_version'):
+                detail += ' · '+compact_model_version(meta['model_version'])
+            manual = meta.get('manual_tags',[])
+            suggestions = photo_tags({'tag_prediction':meta.get('tag_prediction',{})})
+            if manual:
+                detail += '\n手动标签 · '+' / '.join(manual)
+            if suggestions:
+                detail += '\n建议标签 · '+' / '.join(suggestions)
+            ttk.Label(window,text=detail,wraplength=650).pack(side='bottom',padx=12,pady=4)
+            ttk.Label(window,text=f'{item.album} · {item.width} × {item.height} · {item.size/2**20:.2f} MB').pack(side='bottom')
             picture=ImageTk.PhotoImage(pixels, master=window)
             label=ttk.Label(window, image=picture);label.image=picture;label.pack(padx=12,pady=12)
-            ttk.Label(window, text=f'{taken or item.display_date or "时间未知"} · {camera or item.album}').pack(pady=3)
+            time_source = 'EXIF 拍摄时间' if taken else item.date_source
+            ttk.Label(window, text=f'{time_source} · {taken or item.display_date or "时间未知"} · {camera or item.album}',wraplength=630).pack(pady=3)
             ttk.Label(window, text=f'位置 {gps or "未记录"}').pack(pady=3)
-            if meta.get('category'):
-                ttk.Label(window, text=f'模型建议 {category_title(meta["category"])} · {meta["score"]:.0%}').pack(pady=3)
             if gps:
                 ttk.Button(window, text='把照片位置保存为地点', command=lambda:self.edit_place(gps)).pack(pady=8)
 
@@ -771,6 +1083,7 @@ class AlbumClient:
         window = tk.Toplevel(self.root)
         window.title('KeepOrClear 回收区')
         window.geometry('770x420')
+        window.configure(bg=self.colors.panel)
         tree = ttk.Treeview(window, columns=('origin','album'), selectmode='extended')
         tree.heading('origin', text='推测来源')
         tree.column('origin',width=110,stretch=False)
@@ -819,6 +1132,11 @@ class AlbumClient:
 
 
 if __name__ == '__main__':
+    # Opt into system DPI before creating the first Tk window on Windows.
+    import sys
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
     app = tk.Tk()
     AlbumClient(app)
     app.mainloop()

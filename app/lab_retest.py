@@ -10,6 +10,10 @@ from ui_layout import WHITE,INK,ACCENT,button,text
 from ui_polish import MUTED as GRAY,heading
 HISTORY='历史人工回归 · 86 张（已用于 T09 / T10）'
 
+def dataset_label(kind):
+    # Keep the stored value compatible with older team records.
+    return '个人测试集' if kind=='个人留出' else kind
+
 class Retest:
     def eval_choices(self,old_paths):
         self.eval_paths=dict(self.paths)
@@ -39,11 +43,11 @@ class Retest:
         w.transient(self.window)
         def caption(s,color=INK,size=10):
             text(w,s,size,True,color,wraplength=580,justify='left').pack(anchor='w',pady=5)
-        heading(w,f'同批复测 · {len(chosen)} 个权重','只读取留出图，不训练、不修改原图。T10 需要逐图识别文字，耗时较长。',14).pack(fill='x',pady=5)
+        heading(w,f'同批复测 · {len(chosen)} 个权重','只读取测试集图片，不训练、不修改原图。含 OCR 的模型需要逐图识别文字，耗时较长。',14).pack(fill='x',pady=5)
         listing=tk.Listbox(w,height=min(5,len(chosen)),width=65,bd=0,highlightthickness=0,bg='#F4F6FA',fg=INK)
         for name in chosen.values():listing.insert('end',name)
         listing.pack(fill='x',pady=6)
-        heading(w,'留出集','历史回归仅供复现。参与过训练或验证的图片不能作为独立测试。').pack(fill='x',pady=6)
+        heading(w,'测试集','历史回归仅供复现。参与过训练或验证的图片不能作为独立测试。').pack(fill='x',pady=6)
         pick=ttk.Combobox(w,state='readonly',values=list(self.plans),width=62)
         pick.pack(fill='x')
         if self.plans:pick.set(self.snap_box.get() if self.snap_box.get() in self.plans else next(iter(self.plans)))
@@ -63,19 +67,19 @@ class Retest:
             self.launch_batch(list(chosen),baseline,name)
         def prepare():
             w.destroy()
-            self.show('准备数据')
-            self.notice('保存并划分后点击「复测勾选项」，勾选会保留')
+            self.picker_data.for_retest('同批复测')
+            self.notice('保存并划分后将返回同批复测')
         go=button(bar,'开始同批复测',start,True)
         go.pack(side='left')
         if not self.plans:go.config(state='disabled')
-        button(bar,'新建个人留出集',prepare).pack(side='left',padx=8)
+        button(bar,'新建个人测试集',prepare).pack(side='left',padx=8)
         button(bar,'取消',w.destroy).pack(side='right')
         w.grab_set()
 
     def launch_batch(self,keys,reference,name):
         if not self.available():return
         if not self.ensure_member():return
-        if name not in self.plans:return self.notice('请先选择一份可用的留出快照')
+        if name not in self.plans:return self.notice('请先选择一份可用的测试集快照')
         uid=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         dest=self.private/'batches'/uid
         weights=[dict(key=h,path=str(self.eval_paths[h])) for h in keys]
@@ -84,6 +88,7 @@ class Retest:
         path=self.private/'jobs'/(uid+'.json')
         write(path,job)
         def done():
+            self.history_filter=None
             self.reload()
             records=[record_key(p) for p in sorted(dest.glob('*.json'))]
             self.show('交叉复测')
@@ -100,13 +105,13 @@ class Retest:
         first=rows[0]
         name=lambda r:ARCH.get(r['candidate_sha256'],r['candidate_sha256'][:10])
         w=tk.Toplevel(self.window);w.title('同批复测结果');w.geometry('875x560');w.configure(bg=WHITE,padx=18,pady=14)
-        text(w,f"{first['dataset_kind']}   ·   {first['candidate']['n']} 张    /    {first['author']}    /    {first['test_version'][:10]}",13,True).pack(anchor='w')
+        text(w,f"{dataset_label(first['dataset_kind'])}   ·   {first['candidate']['n']} 张    /    {first['author']}    /    {first['test_version'][:10]}",13,True).pack(anchor='w')
 
         hints=[]
         for r in rows:
-            if r['candidate_sha256'] not in ARCH:continue
+            if r['candidate_sha256'] not in ARCH and r.get('ancestor') not in ARCH:continue
             a=r.get('known_overlap')
-            hints.append(name(r)+('  原训练 / 验证 / 测试重合数未知' if not a else f"  与原训练重合 {a['train']} 张，验证 {a['val']} 张，测试 {a['test']} 张"))
+            hints.append(name(r)+(' · '+ARCH[r['ancestor']]+' 来源' if r.get('ancestor') in ARCH and r['candidate_sha256'] not in ARCH else '')+('  原训练 / 验证 / 测试重合数未知' if not a else f"  与原训练重合 {a['train']} 张，验证 {a['val']} 张，测试 {a['test']} 张"))
         if hints:
             text(w,'\n'.join(hints)+'\n仅按图片哈希核对。参与训练或验证的图片不能作为独立测试。',9,color='#985020',justify='left').pack(anchor='w',pady=3)
         cols=['权重','正确数','准确率','宏 F1','相对对照','改对','改错']

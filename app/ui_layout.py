@@ -164,7 +164,7 @@ def build(app):
         app.centers={}
         nav_bar=tk.Frame(header,bg=BG,padx=4,pady=4)
         nav_bar.pack(side='left',padx=15)
-        for key,title in [('标注','图片标注'),('团队','训练与复测')]:
+        for key,title in [('标注','图片标注'),('团队','模型训练')]:
             item=tk.Button(nav_bar,text=title,bd=0,cursor='hand2',padx=12,pady=8,
                            command=lambda k=key:app.switch_section(k),
                            bg=ACCENT if key=='标注' else BG,fg=WHITE if key=='标注' else INK)

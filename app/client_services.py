@@ -84,6 +84,14 @@ class AlbumModel:
         import torch
         from album import LABELS, model_version
         self.current = None
+        if isinstance(mode, Path):
+            from album_archive import ArchiveModel
+            self.mode = 'archive'
+            self.current = ArchiveModel(PRIVATE.parent.parent,mode)
+            self.version = self.current.version
+            self.labels = self.current.labels
+            self.batch_size = 4 if torch.cuda.is_available() else 1
+            return
         options = available_modes()
         if not options or (mode and mode not in options):
             raise ValueError('模型文件不完整，请检查 AI 模型中心。')
@@ -143,6 +151,9 @@ class AlbumModel:
     def batch(self, images):
         if not self.current:
             return [(*self.classify(image), 'legacy') for image in images]
+        if self.mode == 'archive':
+            scores = self.current.predict(images)
+            return [(self.labels[int(row.argmax())],float(row.max()),'archive') for row in scores]
         if self.mode == 'smart':
             scores, hard = self.current.route(images)
         else:
@@ -163,6 +174,7 @@ def read_pixels(path):
 
 def analyse_selection(source, items, previous, progress, mode=None):
     model = AlbumModel(mode)
+    reader = model.current.read if isinstance(mode,Path) else read_pixels
     records = dict(previous)
     checked = failures = 0
     pending = []
@@ -172,13 +184,17 @@ def analyse_selection(source, items, previous, progress, mode=None):
             try:
                 with TemporaryDirectory(prefix='keeporclear-analysis-') as folder:
                     path = download_original(source, item, Path(folder))
-                    pending.append((key, *read_pixels(path)))
+                    pending.append((key, *reader(path)))
             except IO_ERRORS:
                 failures += 1
         if pending and (len(pending) == model.batch_size or index == len(items)):
             results = model.batch([entry[2] for entry in pending])
             for (key, original, _), (category, score, stage) in zip(pending, results, strict=True):
-                records[key] = {'taken_at': original[0], 'gps': original[1], 'camera': original[2],
+                old = records.get(key,{})
+                keep = {k:old[k] for k in ('manual_tags',) if k in old}
+                if old.get('category') == category and 'tag_prediction' in old:
+                    keep['tag_prediction'] = old['tag_prediction']
+                records[key] = {**keep,'taken_at': original[0], 'gps': original[1], 'camera': original[2],
                                 'category': category, 'score': score, 'model_version': model.version,
                                 'stage': stage}
                 checked += 1
@@ -318,3 +334,38 @@ def change_trash(source, items, *, permanently=False):
         except IO_ERRORS:
             failed.append(item)
     return succeeded, failed
+
+def photo_tags(meta):
+    prediction = meta.get('tag_prediction',{})
+    tags = [tag for tag,score in prediction.get('scores',{}).items()
+            if score >= prediction.get('threshold',.1)]
+    return list(dict.fromkeys([*meta.get('manual_tags',[]),*tags]))
+
+
+def analyse_tags(source, items, previous, progress):
+    from album import ANNOTATION_TAGS, annotation_category
+    from predict_tags import TagScorer, DEFAULT_THRESHOLD
+    scorer = TagScorer(PRIVATE.parent.parent/'runtime/siglip-base-patch16-224')
+    records = dict(previous)
+    count = failures = 0
+    for index,item in enumerate(items,1):
+        key = photo_key(source.serial,item)
+        meta = previous.get(key,{})
+        category = annotation_category(meta.get('category'))
+        tags = [t for t in ANNOTATION_TAGS.get(category,()) if t in scorer.supported]
+        prediction = meta.get('tag_prediction',{})
+        if tags and (prediction.get('model_version') != scorer.model_version
+                     or prediction.get('category') != category):
+            try:
+                with TemporaryDirectory(prefix='keeporclear-tags-') as folder:
+                    path = download_original(source,item,Path(folder))
+                    _,pixels = read_pixels(path)
+                scores = scorer.score([pixels],tags)
+                records[key] = dict(meta,tag_prediction=dict(model=scorer.model_name,
+                    category=category,model_version=scorer.model_version,
+                    threshold=DEFAULT_THRESHOLD,scores=scores))
+                count += 1
+            except IO_ERRORS:
+                failures += 1
+        progress(index,len(items),failures)
+    return records,count,failures

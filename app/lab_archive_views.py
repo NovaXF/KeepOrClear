@@ -29,7 +29,7 @@ def prompt_body(r):
     cfg=r['config']
     counts=cfg['split_counts']
     lines=[r['id']+'   '+cfg['method'],cfg['reason'],
-           f"训练 {counts['train']} 张   验证 {counts['val']} 张   留出 {counts['test']} 张" ,
+           f"训练 {counts['train']} 张   验证 {counts['val']} 张   测试集 {counts['test']} 张" ,
            f"学习率 {cfg['learning_rate']}    最佳步 {r['best_step']} / {cfg['steps']}    对照 {r['comparison']}"]
     for title,g in [('人工',r),('AI 匹配',r['ai'])]:
         a,b=g['baseline'],g['candidate']

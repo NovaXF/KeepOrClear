@@ -161,7 +161,7 @@ def partition(rows, fingerprints):
                     subsets[split].append(i)
     train_categories = {annotation_category(rows[i]['label']) for i in subsets['train']}
     if len(train_categories)<2 or not subsets['val'] or not subsets['test']:
-        raise ValueError('人工确认样本还无法分成训练、验证、留出三组。请多标几类，并在至少一类里补足三个不同场景的图。')
+        raise ValueError('人工确认样本还无法分成训练、验证、测试集三组。请多标几类，并在至少一类里补足三个不同场景的图。')
     return subsets
 
 
@@ -210,7 +210,7 @@ def plan_training(sources,folder):
     write(folder/'计划.json',{'sources_local':inputs,'input_count':len(raw),
                             'team_benchmark_sha256':bench_hash,'split_counts':split_counts(subsets),
                             'snapshot_sha256':sha(snapshot),'excluded_counts':dict(excluded)})
-    print(f"已准备 {len(rows)} 张图。训练 {len(subsets['train'])} 张，验证 {len(subsets['val'])} 张，个人留出 {len(subsets['test'])} 张。",flush=True)
+    print(f"已准备 {len(rows)} 张图。训练 {len(subsets['train'])} 张，验证 {len(subsets['val'])} 张，个人测试集 {len(subsets['test'])} 张。",flush=True)
 
 
 def train(source,out,method,reason,starting, encode_rows=encode, plan=None, author=None):
@@ -281,7 +281,7 @@ def train(source,out,method,reason,starting, encode_rows=encode, plan=None, auth
     write(out/'对比结果.json',result)
     render_report(out,config,result)
     print(f"团队参考集 {team['baseline']['correct']} → {team['candidate']['correct']} / {team['candidate']['n']}，"
-          f"个人留出 {personal['baseline']['correct']} → {personal['candidate']['correct']} / {personal['candidate']['n']}",flush=True)
+          f"个人测试集 {personal['baseline']['correct']} → {personal['candidate']['correct']} / {personal['candidate']['n']}",flush=True)
     print('建议提交候选模型' if result['recommended'] else '本轮暂不建议提交，报告已保留',flush=True)
 
 
@@ -301,13 +301,13 @@ def render_report(out,config,result):
     details=[(k,str(v)) for k,v in details if v is not None]
     parts = ['# 团队训练报告','',decision+'。本次训练未自动替换已启用的模型。','', f"改进方法　{config['method']}",f"采用原因　{config['reason']}",'',
              f"优化器 AdamW，学习率 {config['learning_rate']}，每图权重 {config['unit_sample_weight']}，最佳训练步 {result['best_step']}。",
-             f"训练/验证/个人留出数量　{' / '.join(str(n) for n in config['split_counts'].values())}。", '',
+             f"训练/验证/个人测试集数量　{' / '.join(str(n) for n in config['split_counts'].values())}。", '',
              '| 评估集 | 原正确数 → 新正确数 | 正确率变化 | 原宏 F1 → 新宏 F1 | 改对 / 改错 |',
              '| --- | ---: | ---: | ---: | ---: |']
-    for title,key in [('个人留出','personal'),('固定团队参考','team')]:
+    for title,key in [('个人测试集','personal'),('固定团队参考','team')]:
         group=result[key];old=group['baseline'];new=group['candidate']
         parts.append(f"| {title} | {old['correct']} → {new['correct']} / {new['n']} | {100*group['accuracy_delta']:+.2f} 个百分点 | {old['macro_f1']:.3f} → {new['macro_f1']:.3f} | {group['fixed']} / {group['regressed']} |")
-    parts.extend(['',f'宏 F1 对该评估集中出现的类别取平均。团队参考集是一批固定样本，用于对比，发布前应由负责人用独立人工留出再验一次。','',
+    parts.extend(['',f'宏 F1 对该评估集中出现的类别取平均。团队参考集是一批固定样本，用于对比，发布前应由负责人用独立人工测试集再验一次。','',
                   '| 类别 | 团队参考图数 | 原 F1 | 新 F1 |','| --- | ---: | ---: | ---: |'])
     for category,values in result['team']['baseline']['per_class'].items():
         new = result['team']['candidate']['per_class'][category]
@@ -316,7 +316,7 @@ def render_report(out,config,result):
     parts.extend(['','[训练曲线及逐类明细](对比结果.json) · [候选模型](候选模型.pt)'])
     (out/'训练报告.md').write_text('\n'.join(parts)+'\n',encoding='utf8')
     comparison = []
-    for title,key in [('个人留出','personal'),('固定团队参考','team')]:
+    for title,key in [('个人测试集','personal'),('固定团队参考','team')]:
         group=result[key];old=group['baseline'];new=group['candidate']
         colour = 'good' if group['accuracy_delta']>0 else 'bad' if group['accuracy_delta']<0 else ''
         comparison.append(f"<tr><th>{title}</th><td>{old['correct']} → {new['correct']} / {new['n']}</td>"
@@ -339,10 +339,10 @@ td,th{{border-bottom:1px solid #dce2ed;padding:10px;text-align:left}}thead{{back
 <p>改进方法　{escape(config['method'])}<br>采用原因　{escape(config['reason'])}</p>
 <table><thead><tr><th>评估集</th><th>正确数</th><th>正确率变化</th><th>宏 F1</th><th>改对 / 改错</th></tr></thead>
 <tbody>{''.join(comparison)}</tbody></table>
-<p>训练 / 验证 / 个人留出：{' / '.join(str(n) for n in config['split_counts'].values())} 张。最佳训练步：{result['best_step']}。</p>
+<p>训练 / 验证 / 个人测试集：{' / '.join(str(n) for n in config['split_counts'].values())} 张。最佳训练步：{result['best_step']}。</p>
 <h2>团队参考集的分类效果</h2>
 <table><thead><tr><th>类别</th><th>参考图数</th><th>原 F1</th><th>新 F1</th></tr></thead><tbody>{''.join(detail)}</tbody></table>
-<p>宏 F1 按评估中实际出现的类别平均。发布前由负责人在独立人工留出集复评。</p>
+<p>宏 F1 按评估中实际出现的类别平均。发布前由负责人在独立人工测试集复评。</p>
 <h2>训练与复现信息</h2>
 <dl style="overflow-wrap:anywhere">{''.join(f'<dt>{k}</dt><dd>{escape(v)}</dd>' for k,v in details)}</dl>
 <p><a href="输入来源.json">数据划分和版本指纹</a> · <a href="对比结果.json">训练曲线和逐类指标</a></p></html>"""

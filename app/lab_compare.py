@@ -10,7 +10,7 @@ CHARTS=[
     ('各类命中率','格内为命中数 / 该类样本数，颜色越深命中率越高。横线表示无样本。'),
     ('分类变化','相对基准，左侧表示少答对的张数，右侧表示多答对的张数。'),
     ('混淆热力图','点选训练记录切换模型。行是真实类别，列是预测类别，数字为图片数，颜色按行占比。'),
-    ('训练损失曲线','显示选中行对应的权重。蓝色是训练损失，绿色是验证损失，虚线是最佳步。'),
+    ('训练过程曲线','显示选中行的训练与验证准确率、损失。虚线为验证损失最低的一步。早期记录只有损失曲线。'),
     ('准确率趋势','横轴为模型按训练时间排列的序号，纵轴为同一评测集上的准确率。'),
     ('训练量与准确率','横轴为训练图片数，纵轴为准确率。数据量和准确率之间的关系不代表因果。'),
     ('跨成员评测矩阵','列为成员、测试集与对照权重。星号标记同 ID 自测，颜色表示相对基准的变化。'),
@@ -173,10 +173,12 @@ class Compare:
                     path=self.note_path()
                     if path.is_file():note=review(path.read_text('utf-8-sig'),r)
                 except Exception:row('提示','复盘格式或权重不匹配。')
+            from lab_store import memo_parts
+            if memo:=memo_parts(r):row('备注',memo[0]+'\n'+memo[1])
             mode=self.note_mode.current()
             if mode==2:
                 d=cfg['split_counts']
-                row('数据',f"训练 {d['train']}    验证 {d['val']}    留出 {d['test']}")
+                row('数据',f"训练 {d['train']}    验证 {d['val']}    测试集 {d['test']}")
                 row('训练',f"学习率 {cfg.get('learning_rate','—')}    最佳步 {r['best_step']} / {cfg.get('steps','—')}")
                 row('权重',r['candidate_sha256'])
             elif note:

@@ -27,7 +27,7 @@ def refresh(archive):
         for ref in refs.split('、'):
             if ref not in train or train[ref][2]!=key:raise ValueError(key+' 缺少关联训练')
     for title,items,other,tip in [
-        ('模型训练',train,'方案变更','按实际训练实验计数。T01–T03 为十分类，三次留出集不同。T04–T08 为十二分类，360 张留出以 AI 初标为主，仅作回归比较。'),
+        ('模型训练',train,'方案变更','按实际训练实验计数。T01–T03 为十分类，三次测试集不同。T04–T08 为十二分类，360 张测试图片以 AI 初标为主，仅作回归比较。'),
         ('方案变更',plans,'模型训练','包括训练方法、分类、标签、数据复核、推理与产品变化。数量为当时的归档记录。标注时请查 [现行分类](../现行分类.md)。')]:
         lines=['# '+title+'记录','',f'[返回总览](../迭代总览.md) · [切换到{other}](../{other}/索引.md) · [报告要求](../报告要求.md)','',tip,'',f'共 {len(items)} 轮，最新在前。点击标题查看完整记录。','','| 编号 | 日期 | 内容 | 结果 | 关联 |','|---|---|---|---|---|']
         for key,(name,stamp,refs,summary) in items.items():

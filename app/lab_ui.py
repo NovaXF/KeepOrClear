@@ -6,12 +6,12 @@ from ui_layout import WHITE,BG,ACCENT,INK,TINT,LINE,button,text
 from studio import box,action,line,GRAY,GREEN
 from lab_engine import NAMES,read,write,sha
 from lab_discovery import archives,snapshot
-from lab_store import scan,review,latest,record_key
+from lab_store import memo_parts,scan,review,latest,record_key
 from lab_views import Charts
 from lab_compare import Compare
 from ui_polish import help_icon,SELECT,HOVER
-from lab_retest import Retest
-from lab_batch import ARCH
+from lab_retest import Retest,dataset_label
+from lab_batch import ARCH,BLOCKS,TITLES,T09
 from lab_archive_views import examples,prompt_body
 from lab_identity import detect
 import threading
@@ -34,6 +34,10 @@ def combo(p,items=(),width=32):
     w=ttk.Combobox(p,width=width,state='readonly')
     w.pack(side='left',padx=(0,8));choose(w,items)
     return w
+def feature_text(c):
+    names=' + '.join(TITLES[k] for k in TITLES if k in c.get('blocks',['full']))
+    return names+f"   ·   {c.get('dimensions',768):,} 维"
+
 def score(s):return f"{s['correct']}/{s['n']}  ·  {s['accuracy']:.1%}"
 def delta(r):
     return f"{100*(r['candidate']['accuracy']-r['baseline']['accuracy']):+.2f} pp" if r['baseline_sha256'] else '无对照'
@@ -45,7 +49,7 @@ def view(parent,title,body,actions=()):
     for name,fn in actions:action(bar,name,fn)
     t=tk.Text(w,wrap='word',relief='flat',bg=BG,fg=INK,padx=20,pady=14,spacing3=6)
     s=ttk.Scrollbar(w,command=t.yview);s.pack(side='right',fill='y');t.config(yscrollcommand=s.set)
-    t.pack(fill='both',expand=True);t.insert('end',body);t.config(state='disabled')
+    t.pack(fill='both',expand=True);t.insert('end',body.replace('留出集','测试集').replace('留出','测试集'));t.config(state='disabled')
     return w
 
 class Lab(Retest,Compare,Charts):
@@ -76,8 +80,9 @@ class Lab(Retest,Compare,Charts):
         from lab_tree import Overview
         self.overview=Overview(self)
         self.build_prepare()
-        self.build_fit()
-        self.build_eval()
+        self.build_training()
+        from lab_monitor import Monitor
+        self.monitor=Monitor(self)
         for table in (self.library,self.history):
             table.tag_configure('mine',background='#F0F6FF',foreground=HOVER)
         if not self.manual:self.request_login()
@@ -126,6 +131,16 @@ class Lab(Retest,Compare,Charts):
         if self.team:
             name={'团队看板':'模型对比','发起训练':'准备数据','权重与实验':'模型对比','分析图表':'模型对比'}.get(name,name)
             if name=='训练数据管理':name='准备数据'
+            if name in ('准备数据','开始训练','模型训练') and hasattr(self,'picker_data'):
+                self.picker_data.restore_plan()
+            if name in ('开始训练','交叉复测'):
+                self.switch_mode('train' if name=='开始训练' else 'eval')
+                name='模型训练'
+            footer=self.stop_button.master
+            if name=='训练进度' and (not self.busy or self.monitor.active):
+                footer.pack_forget()
+            elif not footer.winfo_manager():
+                footer.pack(side='bottom',fill='x')
             self.active_page=name
             if name=='权重管理':self.weight_library.refresh()
             if name=='准备数据':self.picker_data.sync()
@@ -137,9 +152,9 @@ class Lab(Retest,Compare,Charts):
         for item in p.winfo_children():item.destroy()
         bar=self.make_compare(p)
         self.batch_eval_btn=button(bar,'复测勾选项',self.checked_test,True)
-        help_icon(bar,'用同一份留出集复测已勾选的本地权重。只做推理，不改变原图和模型。').pack(side='right',padx=(5,0))
+        help_icon(bar,'用同一份测试集复测已勾选的本地权重。只做推理，不改变原图和模型。').pack(side='right',padx=(5,0))
         self.batch_eval_btn.pack(side='right')
-        button(bar,'新建训练',lambda:self.show('准备数据')).pack(side='right',padx=6)
+        button(bar,'新建训练',lambda:self.show('开始训练')).pack(side='right',padx=6)
         ttk.Style().configure('Lab.Treeview',rowheight=33,background=WHITE,fieldbackground=WHITE)
         holder=tk.Frame(p,bg=WHITE,height=114)
         holder.pack(fill='x')
@@ -165,9 +180,17 @@ class Lab(Retest,Compare,Charts):
         menu=self.action_menu
         menu.delete(0,'end')
         r=self.current()
+        h=self.selected_weight()
+        if h in self.eval_paths:
+            menu.add_command(label='基于此模型训练',command=lambda:self.open_model(h,'train'))
+        if h in self.eval_paths:
+            menu.add_command(label='交叉复测',command=lambda:self.open_model(h,'eval'))
+        if h:
+            menu.add_command(label='查看复测历史',command=lambda:self.model_history(h))
+        if self.library.selection() and self.library.selection()[0] in self.records:
+            menu.add_command(label='加入模型对比',command=lambda:self.compare_archive(self.library.selection()[0]))
         if r:
-            if r['candidate_sha256'] in self.paths:
-                menu.add_command(label='从此权重继续训练',command=self.to_fit)
+            if h in self.paths:
                 menu.add_command(label='批量预测并另存',command=self.predict_lab)
             menu.add_command(label='生成共享记录',command=self.publish_run)
             menu.add_command(label='复制 AI 复盘材料',command=lambda:self.copy_prompt(r))
@@ -184,7 +207,7 @@ class Lab(Retest,Compare,Charts):
         self.show('模型对比')
         self.reveal_chart(7)
     def help_lab(self):
-        view(self.window,'共享与复测','1   训练数据管理 → 筛选并勾选已确认图片 → 保存并划分。保存后可用于训练或复测。\n\n2   训练完成后选中记录，生成共享 JSON。把 AI复盘模板.md 与摘要给 AI，核实后导入回复。\n\n3   只提交 app/team-results、team-reviews、team-evaluations 中检查过的新增文件。没有自动上传。拉取后工作台自动更新。\n\n4   在「权重管理」同步团队权重。共享前检查模型名、作者和日期。公开仓库中的权重任何人都能下载。仅使用可信来源。\n\n5   复测时选同一基线与同一份个人快照。换人时分别查看各自变化，无法核实是否与作者训练集重叠。\n\n此处使用 13 类 SigLIP 线性分类头。T09、T10 支持同批复测和继承训练。', [('打开 AI 模板',lambda:reveal(self.home/'AI复盘模板.md'))])
+        view(self.window,'共享与复测','1   训练数据管理 → 筛选并勾选已确认图片 → 保存并划分。保存后可用于训练或复测。\n\n2   训练完成后选中记录，生成共享 JSON。把 AI复盘模板.md 与摘要给 AI，核实后导入回复。\n\n3   只提交 app/team-results、team-reviews、team-evaluations 中检查过的新增文件。没有自动上传。拉取后工作台自动更新。\n\n4   在「权重管理」同步团队权重。共享前检查模型名、作者和日期。公开仓库中的权重任何人都能下载。仅使用可信来源。\n\n5   复测时选同一基线与同一份个人测试集快照。换人时分别查看各自变化，无法核实是否与作者训练集重叠。\n\n此处使用 13 类 SigLIP 线性分类头。T09、T10 均可继承训练和同批复测。', [('打开 AI 模板',lambda:reveal(self.home/'AI复盘模板.md'))])
     def reload(self,focus=None):
         self.inventory=snapshot(self.home)
         self.runs,self.tests,self.paths,errors=scan(self.home,self.inventory)
@@ -240,21 +263,42 @@ class Lab(Retest,Compare,Charts):
             try:
                 data=read(p);d=data['split_counts']
                 title=(data.get('name','')+' · ' if data.get('name') else '')+p.parent.name
-                self.plans[f"{title}   ·   留出 {d['test']} 张"]=p.parent
+                self.plans[f"{title}   ·   测试集 {d['test']} 张"]=p.parent
             except Exception:continue
         self.picker_data.choices(self.plans)
         self.eval_choices(old_paths)
-        choose(self.parent_box,['从头训练分类层',*self.eval_options])
-        choose(self.target_box,list(self.eval_options))
         choose(self.base_box,['仅测候选',*self.eval_options])
         choose(self.snap_box,list(self.plans))
-        self.history.delete(*self.history.get_children())
-        for k,(r,p) in sorted(self.tests.items(),key=lambda x:x[1][0]['date'],reverse=True):
-            self.history.insert('','end',iid=k,values=(r['author'],ARCH.get(r['candidate_sha256'],r['candidate_sha256'][:9]),r['test_version'][:8],score(r['candidate']),f"{r['candidate']['macro_f1']:.3f}",delta(r), '已生成' if (self.home/'team-evaluations'/('lab-'+k+'.json')).exists() else '本机'))
-        if previous and previous[0] in self.tests:self.history.selection_set(previous[0])
+        self.sync_models()
+        self.render_history(previous)
         self.refresh_colors()
         self.selected()
         if self.active_page=='权重管理':self.weight_library.refresh()
+
+    def render_history(self,previous=()):
+        self.history.delete(*self.history.get_children())
+        for k,(r,p) in sorted(self.tests.items(),key=lambda x:x[1][0]['date'],reverse=True):
+            if self.history_filter and r['candidate_sha256']!=self.history_filter:continue
+            self.history.insert('','end',iid=k,values=(r['author'],ARCH.get(r['candidate_sha256'],r['candidate_sha256'][:9]),r['test_version'][:8],score(r['candidate']),f"{r['candidate']['macro_f1']:.3f}",delta(r), '已生成' if (self.home/'team-evaluations'/('lab-'+k+'.json')).exists() else '本机'))
+        if previous and self.history.exists(previous[0]):self.history.selection_set(previous[0])
+        count=len(self.history.get_children())
+        title='复测历史' if not self.history_filter else '复测历史 · '+self.history_filter[:12]
+        self.history_title.config(text=f'{title}  ({count})')
+        self.all_tests.config(state='normal' if self.history_filter else 'disabled')
+
+    def model_history(self,h=None):
+        self.history_filter=h
+        if h:self.open_model(h,'eval')
+        else:self.show('交叉复测')
+        self.render_history()
+        self.refresh_colors()
+
+    def selected_weight(self):
+        r=self.current()
+        if r:return r['candidate_sha256']
+        a=self.archived()
+        if a and len(a['weights'])==1:return a['weights'][0]
+
     def current(self):
         ids=self.library.selection()
         return self.runs[ids[0]][0] if ids and ids[0] in self.runs else None
@@ -284,31 +328,31 @@ class Lab(Retest,Compare,Charts):
         try:
             if Path(path).stat().st_size>=10000000:raise ValueError('文件超过工作台线性分类头大小范围')
             h=sha(path);dest=self.private/'weights'/(h+'.pt')
-            dest.parent.mkdir(exist_ok=True)
+            dest.parent.mkdir(parents=True,exist_ok=True)
             if h not in self.paths:shutil.copyfile(path,dest)
             match=next((k for k,(r,p) in self.runs.items() if r['candidate_sha256']==h),None)
             self.reload(match)
-            if h in ARCH:
-                tag=ARCH[h]
-                self.checked.add(tag)
-                self.paint_ticks()
-                if self.library.exists(tag):self.library.selection_set(tag)
-                self.notice(tag+' 权重已匹配，请点「复测勾选项」')
-                return
-            self.target_box.set(self.option(h))
-            self.notice('已按指纹匹配作者和记录' if match else '尚无作者摘要，请同步记录。使用前会校验格式。')
-            if not match:self.show('交叉复测')
+            mode=self.training_mode if self.active_page=='模型训练' else 'eval'
+            self.open_model(h,mode)
+            self.notice('已选中导入的权重，运行时将校验格式')
         except Exception as e:self.notice(str(e))
-    def option(self,h):return next(k for k,v in self.eval_options.items() if v==h)
-    def to_test(self):
-        r=self.current()
-        self.target_box.set(self.option(r['candidate_sha256']))
-        if r['baseline_sha256'] in self.options.values():self.base_box.set(self.option(r['baseline_sha256']))
-        elif self.base_box.get()==self.target_box.get():self.base_box.current(0)
-        self.show('交叉复测')
-    def to_fit(self):
-        self.parent_box.set(self.option(self.current()['candidate_sha256']))
-        self.show('开始训练' if self.team_plan else '准备数据')
+    def option(self,h):return next(k for k,v in self.options.items() if v==h)
+    def remember_model(self,h,mode):
+        self.model_keys[mode]=h
+        if mode=='train':self.inherit=bool(h)
+        if self.history_filter and self.history_filter!=h:
+            self.history_filter=None
+            self.render_history()
+            self.refresh_colors()
+
+    def open_model(self,h,mode):
+        self.remember_model(h,mode)
+        if mode=='eval':
+            r=self.current()
+            baseline=r.get('baseline_sha256') if r and r['candidate_sha256']==h else None
+            self.base_box.set(next((k for k,v in self.eval_options.items() if v==baseline),'仅测候选'))
+        self.switch_mode(mode)
+        self.show('模型训练')
     def publish_run(self):
         if self.current():self.publish_local(self.library,'team-results',self.runs)
         else:self.notice('请先完成一次训练')
@@ -319,7 +363,7 @@ class Lab(Retest,Compare,Charts):
         if dest.exists():return reveal(dest)
         def save():
             if record_key(p)!=k:return self.notice('记录变化，请刷新')
-            dest.parent.mkdir(exist_ok=True);shutil.copyfile(p,dest);w.destroy()
+            dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,dest);w.destroy()
             self.reload(k);self.notice('已生成共享文件，尚未上传');reveal(dest)
         w=view(self.window,'提交前请检查成员 ID和文字中的隐私信息',p.read_text('utf8'),[('确认生成共享 JSON',save)])
     def note_path(self,k=None):
@@ -351,15 +395,20 @@ class Lab(Retest,Compare,Charts):
         body=prompt+'\n\n本次训练的共享摘要如下。请按照上述协议输出。\n'+json.dumps(r,ensure_ascii=False,indent=2)
         self.window.clipboard_clear()
         self.window.clipboard_append(body)
-        messagebox.showinfo('复盘材料已复制','已复制 AI 规范和本轮摘要。检查成员 ID、方法与原因后粘贴给 AI，将回复保存为 .md 再导入。',parent=self.window)
+        messagebox.showinfo('复盘材料已复制','已复制 AI 规范和本轮摘要。检查成员 ID 和个人备注后粘贴给 AI，将回复保存为 .md 再导入。',parent=self.window)
 
     def inspect(self):
         if self.archived():return self.open_archive(self.archived())
         r=self.current()
         if not r:return self.notice('请先选择一条记录')
         c=r['config'];p=self.note_path()
-        lines=[c['method'],c['reason'],f"作者 {r['author']}    留出 {score(r['candidate'])}   宏 F1 {r['candidate']['macro_f1']:.4f}   {delta(r)}",
+        lines=[c['method'],c['reason'],f"作者 {r['author']}    测试集 {score(r['candidate'])}   宏 F1 {r['candidate']['macro_f1']:.4f}   {delta(r)}",
                f"学习率 {c.get('learning_rate')}   最佳步 {r['best_step']} / {len(r['curve'])}",'权重 '+r['candidate_sha256'],'父权重 '+str(r['baseline_sha256'] or '无')]
+        if memo:=memo_parts(r):lines.extend(['备注    '+memo[0],memo[1]])
+        lines.append('特征    '+feature_text(c))
+        a=r.get('known_overlap')
+        if a and a['train']+a['val']:lines.append(f"历史训练或验证重合 {a['train']+a['val']} 张，仅供回归对比。")
+        lines.append('人工标注加权    '+('开启 · AI 来源 × 0.65' if c.get('human_weight') else '关闭'))
         if p.exists():
             try:
                 a=review(p.read_text('utf-8-sig'),r)
@@ -443,42 +492,217 @@ class Lab(Retest,Compare,Charts):
             return False
         self.notice('已保存成员 ID · '+value+'，下次打开自动使用')
         return True
-    def identity(self,p):
+    def build_training(self):
+        page=self.page('模型训练','','')
+        self.training_mode='train'
+        self.model_keys={'train':None,'eval':None}
+        self.history_filter=None
+        top=box(page)
+        self.mode_buttons={}
+        for mode,title in [('train','自主训练'),('eval','交叉复测')]:
+            self.mode_buttons[mode]=action(top,title,lambda m=mode:self.switch_mode(m))
+        self.mode_hint=text(top,'',color=GRAY)
+        self.mode_hint.pack(side='left',padx=6)
+        tk.Frame(page,bg=LINE,height=1).pack(fill='x',pady=(0,12))
+        self.inherit=False
+        self.start_row=tk.Frame(page,bg=WHITE)
+        text(self.start_row,'训练方式',width=10).pack(side='left')
+        self.new_button=action(self.start_row,'创建全新模型',lambda:self.set_start(False))
+        self.inherit_button=action(self.start_row,'继承已有模型',lambda:self.set_start(True))
+        help_icon(self.start_row,'两种方式都保留 SigLIP 的看图能力。新建会重新学习分类，继承会从父模型的分类参数继续训练，另存新权重。继承时自动沿用原特征和归一化参数。').pack(side='left')
+        bar=self.model_row=tk.Frame(page,bg=WHITE)
+        self.model_label=text(bar,'父模型',width=10)
+        self.model_label.pack(side='left')
+        self.model_box=combo(bar,width=46)
+        self.model_box.bind('<<ComboboxSelected>>',self.pick_model)
+        action(bar,'导入权重',self.import_pt)
+        self.model_box.bind('<MouseWheel>',lambda e:'break')
+        self.parent_info=tk.Label(page,bg=TINT,fg=INK,justify='left',anchor='w',padx=12,pady=6,
+                                  font=('Microsoft YaHei UI',10))
+        self.feature_row=tk.Frame(page,bg=WHITE)
+        text(self.feature_row,'图像特征',width=10).pack(side='left')
+        self.blocks={}
+        for key,title in TITLES.items():
+            var=self.blocks[key]=tk.BooleanVar(value=key=='full')
+            w=ttk.Checkbutton(self.feature_row,text=title,variable=var)
+            w.pack(side='left',padx=(0,12))
+            if key=='full':w.state(['disabled'])
+        help_icon(self.feature_row,
+                  '整图（必选）  看整张图的内容和布局，输入为 224 × 224 像素。\n\n'
+                  '高清  再看一遍 336 × 336 的整图，保留更多小图标和细节。\n\n'
+                  '上下区域  把顶部和底部拼在一起，突出标题栏、导航栏等线索。\n\n'
+                  '局部裁剪  竖图看上下两端，横图看左右两端，各取一个正方形。\n\n'
+                  '长图适配  超长竖图另看上段，其他图片补白成正方形，保留比例。\n\n'
+                  'OCR 文字  在本机识别文字，利用关键词和排版辅助分类，耗时较长。').pack(side='left')
+        self.forms={mode:tk.Frame(page,bg=WHITE) for mode in self.mode_buttons}
+        self.build_fit(self.forms['train'])
+        self.build_eval(self.forms['eval'])
+        self.switch_mode('train')
+
+    def switch_mode(self,mode):
+        self.training_mode=mode
+        for key,panel in self.forms.items():
+            panel.pack_forget()
+            self.mode_buttons[key].config(style='Primary.TButton' if key==mode else 'TButton')
+        self.forms[mode].pack(fill='both',expand=True)
+        train=mode=='train'
+        self.model_label.config(text='父模型' if train else '待测模型')
+        self.layout_start()
+        if hasattr(self,'eval_options'):self.sync_models()
+
+    def layout_start(self):
+        for w in (self.start_row,self.model_row,self.parent_info,self.feature_row):w.pack_forget()
+        train=self.training_mode=='train'
+        panel=self.forms[self.training_mode]
+        if train:
+            self.start_row.pack(before=panel,fill='x',pady=(0,10))
+            self.new_button.config(style='TButton' if self.inherit else 'Primary.TButton')
+            self.inherit_button.config(style='Primary.TButton' if self.inherit else 'TButton')
+            self.mode_hint.config(text='沿用父模型的分类参数，另存新权重。' if self.inherit else '保留 SigLIP，重新学习十三分类。')
+        if train and not self.inherit:
+            self.feature_row.pack(before=panel,fill='x',pady=(0,10))
+        if not train or self.inherit:
+            self.model_row.pack(before=panel,fill='x',pady=(0,10))
+        if train and self.inherit:
+            self.parent_info.pack(before=panel,fill='x',pady=(0,10))
+
+    def set_start(self,inherit):
+        self.inherit=inherit
+        if inherit and not self.model_keys['train']:
+            self.model_keys['train']=next(iter(self.eval_options.values()),None)
+        self.layout_start()
+        self.sync_models()
+
+    def history_warning(self,h):
+        if not self.team_plan:return ''
+        from lab_batch import dataset,overlap
+        origin=h if h in ARCH else next((r.get('ancestor') for r,_ in self.runs.values() if r['candidate_sha256']==h),None)
+        if origin not in ARCH:return ''
+        try:
+            snap=self.team_plan/'本轮数据划分.csv'
+            key=(origin,snap,snap.stat().st_mtime_ns)
+            if getattr(self,'overlap_key',None)!=key:
+                self.overlap_value=overlap(origin,dataset(dict(plan=self.team_plan)))
+                self.overlap_key=key
+            counts=self.overlap_value
+        except (OSError,ValueError,KeyError):counts=None
+        if counts is None:return '未找到历史划分，无法核实测试集重合。'
+        n=counts['train']+counts['val']
+        return f"测试集有 {n} 张参与过 {ARCH[origin]} 的训练或验证，仅供回归对比。" if n else ''
+
+    def parent_summary(self,h):
+        if h in ARCH and h in self.eval_paths:
+            tag=ARCH[h]
+            model=self.examples.get(tag)
+            desc='整图 · 768 维' if h==T09 else '整图 + 高清 + 上下区域 + 局部裁剪 + 长图适配 + OCR · 8,731 维'
+            title=tag+'    ·    已锁定    '+desc
+            if model:
+                m=model['candidate']
+                title+=f"\n{model['author']}    ·    训练 {model['config']['split_counts']['train']:,} 张    ·    原人工评测 {score(m)}    ·    宏 F1 {m['macro_f1']:.4f}"
+            return title
+        if not h or h not in self.eval_paths:
+            return ('父模型不在本机，请重新选择或导入。' if h else '请导入新版工作台权重，或先创建全新模型。')
+        for k,(r,_) in sorted(self.runs.items(),key=lambda item:item[1][0]['date'],reverse=True):
+            if r['candidate_sha256']!=h:continue
+            from lab_tree import changes
+            c=r['config']
+            m=r['candidate']
+            change=' '.join(changes(self,k,r).split())
+            author=r['author'][:20]
+            return (f"{author}    ·    训练 {c['split_counts']['train']:,} 张    ·    原测试集 {score(m)}    ·    宏 F1 {m['macro_f1']:.4f}\n"
+                    +'主要改动    '+change[:48]+('…' if len(change)>48 else '')+'\n已锁定    '+feature_text(c))
+        return '本机权重  '+h[:12]+'    ·    未同步训练记录，作者、改动和成绩未知。'
+
+    def sync_models(self):
+        mode=self.training_mode
+        train=mode=='train'
+        options=self.eval_options
+        items=list(options)
+        h=self.model_keys[mode]
+        selected=next((name for name,key in options.items() if key==h),None)
+        self.model_box.config(values=items)
+        self.model_box.set(selected or (items[0] if items and not train and not h else ''))
+        self.model_box.config(state='readonly' if items else 'disabled')
+        if not train:
+            if not h and self.model_box.get():self.model_keys[mode]=options[self.model_box.get()]
+            if self.base_box.get()==self.model_box.get():self.base_box.current(0)
+            self.eval_button.config(state='normal' if self.model_box.get() and self.snap_box.get() else 'disabled')
+            if not self.model_box.get():self.mode_hint.config(text='请先导入待测模型，或在自主训练中生成权重。')
+            elif not self.snap_box.get():self.mode_hint.config(text='请先新建快照，保存并划分后即可复测。')
+            else:self.mode_hint.config(text='在同一份测试集上评估模型，不修改权重。')
+        else:
+            if self.inherit:
+                warning=self.history_warning(h)
+                summary=self.parent_summary(h)
+                self.parent_info.config(text=summary+('\n'+warning if warning else ''),
+                                        bg='#FFF5E5' if warning else TINT,fg='#84410D' if warning else INK)
+            ready=self.team_plan and (not self.inherit or selected)
+            self.team_train_button.config(state='normal' if ready else 'disabled')
+
+    def pick_model(self,event):
+        self.remember_model(self.eval_options.get(self.model_box.get()),self.training_mode)
+        self.sync_models()
+
+    def steps_hint(self):
+        train='全部训练图片'
+        if self.team_plan and self.picker_data.saved==self.team_plan:
+            count=sum(r['split']=='train' for _,_,r,_,_ in self.picker_data.rows)
+            train=f'全部 {count} 张训练图'
+        return (f'训练步数决定更新多少次。每一步用{train}的特征，更新一次分类层。\n\n'
+                '填 80 就更新 80 次。每步都用验证集检查，最终保留验证损失最低的一步。\n\n'
+                '可填 1–2000。太少可能没学够，太多可能只记住训练图。建议先用 80。')
+
+    def weight_hint(self):
+        body=('不勾选  每张训练图权重都是 1。\n\n'
+              '勾选  人工标注或人工改过的标签权重为 1。来源仍是 AI 的标签，即使已确认，权重也降到 0.65。\n\n'
+              '只影响训练时各图的相对贡献，图片都保留。验证和测试始终等权。')
+        if self.team_plan and self.picker_data.saved==self.team_plan:
+            rows=[r for _,_,r,_,_ in self.picker_data.rows if r['split']=='train']
+            ai=sum(r.get('label_source','').startswith('ai') for r in rows)
+            body+=f'\n\n当前方案勾选后  {len(rows)-ai} 张 × 1，{ai} 张 × 0.65。'
+            if ai in (0,len(rows)):body+='\n所有图片权重相同，勾选不改变相对贡献。'
+        return body
+
+    def build_fit(self,p):
         bar=box(p)
-        text(bar,'成员 ID  ').pack(side='left')
-        self.member_input(bar).pack(side='left',padx=(0,8))
-        action(bar,'保存 ID',self.save_member)
-    def build_fit(self):
-        p=self.page('开始训练','训练模型','冻结本地 SigLIP，训练线性分类层。根据验证损失选择最佳步，留出集只用于最后评测。')
-        self.ready=line(p,'',color=GREEN)
-        bar=box(p);action(bar,'更改数据',lambda:self.show('准备数据'))
-        self.parent_box=combo(bar,width=42)
-        self.identity(p)
-        self.method=tk.StringVar();self.reason=tk.StringVar()
-        for t,v in [('权重名称 / 主要改动',self.method),('本次想验证什么',self.reason)]:
-            line(p,t,color=GRAY);ttk.Entry(p,textvariable=v).pack(fill='x',pady=(0,9))
+        text(bar,'当前方案',width=10).pack(side='left')
+        self.ready=text(bar,'',color=GREEN,wraplength=700,justify='left')
+        self.ready.pack(side='left')
+        self.training_memo=tk.StringVar()
+        bar=box(p)
+        text(bar,'备注（选填）',width=10).pack(side='left')
+        help_icon(bar,'最多 180 字。开始训练时自动记录成员 ID 和时间。备注会随共享记录和 AI 复盘材料一起提供，请勿填写隐私信息。权重按特征和时间自动命名。').pack(side='right',padx=6)
+        ttk.Entry(bar,textvariable=self.training_memo).pack(side='left',fill='x',expand=True)
         bar=box(p)
         self.steps=tk.StringVar(value='80');self.lr=tk.StringVar(value='0.008')
         for label,var in [('训练步数',self.steps),('学习率',self.lr)]:
             text(bar,label).pack(side='left')
-            help_icon(bar,'最多训练 2000 步，保留验证损失最低的一步。' if var is self.steps else '控制每次参数更新的幅度。取值大于 0 且不超过 1。').pack(side='left',padx=4)
+            hint=self.steps_hint if var is self.steps else (
+                '学习率控制每次调整参数的幅度。0.008 是更新系数，不代表准确率每步提高 0.8%。\n\n'
+                '太大可能反复跳过合适的位置，太小则需要更多步才能学到变化。\n\n'
+                '先用 0.008。若验证损失反复大幅波动，可固定其他设置，试试 0.004。')
+            help_icon(bar,hint).pack(side='left',padx=4)
             ttk.Entry(bar,textvariable=var,width=10).pack(side='left',padx=10)
+        self.human_weight=tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar,text='人工标注加权',variable=self.human_weight).pack(side='left',padx=(12,4))
+        help_icon(bar,self.weight_hint).pack(side='left')
         self.team_train_button=action(box(p),'开始训练并保存权重',lambda:self.start_lab('train'),True)
         self.picker_data.clear_plan()
-    def build_eval(self):
-        p=self.page('交叉复测','交叉复测','只做推理。选同一留出快照和同一对照权重，才能比较提升幅度。双击下方记录查看详细结果。')
-        self.identity(p)
-        for name,label in [('target_box','候选权重'),('base_box','对照权重'),('snap_box','留出快照')]:
-            bar=box(p);text(bar,label,width=8).pack(side='left')
-            help_icon(bar,{'target_box':'要评估的本机权重，支持 T09、T10 和工作台模型。','base_box':'用来统计改对和改错的对照模型。也可只评估候选。','snap_box':'选择冻结的个人留出集或历史回归样本。'}[name]).pack(side='left',padx=(0,9))
+    def build_eval(self,p):
+        for name,label in [('base_box','对照模型'),('snap_box','测试集快照')]:
+            bar=box(p)
+            text(bar,label,width=10).pack(side='left')
             setattr(self,name,combo(bar,width=46))
-            if name=='target_box':action(bar,'导入权重',self.import_pt)
-            if name=='snap_box':action(bar,'新建快照',lambda:self.show('准备数据'))
+            if name=='snap_box':action(bar,'新建快照',lambda:self.picker_data.for_retest('交叉复测'))
+            else:help_icon(bar,'可只评估待测模型。选择对照后会统计改对、改错的图片数量。').pack(side='left')
+        self.eval_button=action(box(p),'开始复测',lambda:self.start_lab('eval'),True)
         bar=box(p)
-        action(bar,'开始复测',lambda:self.start_lab('eval'),True)
-        action(bar,'生成共享复测记录',lambda:self.publish_local(self.history,'team-evaluations',self.tests))
+        self.history_title=text(bar,'复测历史',11,True)
+        self.history_title.pack(side='left',padx=(0,12))
+        self.all_tests=action(bar,'全部记录',self.model_history)
         action(bar,'同批结果',self.reopen_batch)
         action(bar,'查看矩阵',self.matrix)
+        action(bar,'生成共享记录',lambda:self.publish_local(self.history,'team-evaluations',self.tests))
         self.history=table(p,{'测试者 ID':110,'权重':100,'测试集':95,'准确率':128,'宏 F1':78,'变化':90,'共享':76})
         self.history.bind('<Double-1>',self.test_detail)
     def reopen_batch(self):
@@ -491,7 +715,7 @@ class Lab(Retest,Compare,Charts):
         r=self.tests[self.history.selection()[0]][0]
         lines=[r['author']+'    '+r['date'],'候选权重 '+r['candidate_sha256'],'基线 '+str(r['baseline_sha256'] or '未选'),
                '测试集 '+r['test_version'],score(r['candidate'])+'   '+delta(r)]
-        if r.get('dataset_kind'):lines.insert(1,r['dataset_kind']+' · '+ARCH.get(r['candidate_sha256'],'工作台模型'))
+        if r.get('dataset_kind'):lines.insert(1,dataset_label(r['dataset_kind'])+' · '+ARCH.get(r['candidate_sha256'],'工作台模型'))
         if 'baseline' in r:lines.append(f"原准确率 {score(r['baseline'])}   改对 {r['fixed']}   改错 {r['regressed']}")
         for i,name in enumerate(NAMES):
             a=r['candidate']['matrix'][i]
@@ -507,18 +731,28 @@ class Lab(Retest,Compare,Charts):
         uid=stamp()
         job=dict(mode=mode,author=author,weights=[],out=str(self.private/mode/uid))
         if mode=='train':
-            if not self.team_plan:return self.show('准备数据')
+            if not self.team_plan:return self.notice('请先在「训练数据管理」保存并划分方案')
             try:
                 steps=int(self.steps.get());lr=float(self.lr.get())
                 if not 1<=steps<=2000 or not 0<lr<=1:raise ValueError
             except ValueError:return self.notice('步数填 1–2000 的整数，学习率大于 0 且不超过 1')
-            if not self.method.get().strip() or not self.reason.get().strip():return self.notice('请填写改动和验证目标')
-            job.update(plan=str(self.team_plan),method=self.method.get().strip(),reason=self.reason.get().strip(),steps=steps,lr=lr)
-            opts=[self.parent_box.get()]
+            memo=self.training_memo.get().strip()
+            if len(memo)>180:return self.notice('备注请控制在 180 字以内')
+            if memo:job.update(memo=memo,memo_time=datetime.now().astimezone().isoformat(timespec='seconds'))
+            job.update(plan=str(self.team_plan),steps=steps,lr=lr)
+            job['human_weight']=self.human_weight.get()
+            if not self.inherit:job['blocks']=[k for k,v in self.blocks.items() if v.get()]
+            opts=[]
+            if self.inherit:
+                name=self.model_box.get()
+                h=self.eval_options.get(name)
+                if not h or h!=self.model_keys['train'] or h not in self.eval_paths:
+                    return self.notice('请先选择可继承的父模型')
+                opts=[name]
         elif mode=='eval':
-            if not self.target_box.get():return self.notice('先导入权重或完成训练')
-            if not self.snap_box.get():return self.notice('请点「新建快照」准备留出集')
-            opts=[self.target_box.get(),self.base_box.get()]
+            if not self.model_box.get():return self.notice('先导入权重或完成训练')
+            if not self.snap_box.get():return self.notice('请点「新建快照」准备测试集')
+            opts=[self.model_box.get(),self.base_box.get()]
             if opts[0]==opts[1]:return self.notice('候选与对照相同，请更换对照')
             keys=[self.eval_options[v] for v in opts if v in self.eval_options]
             if len(set(keys))!=len(keys):return self.notice('候选和对照是同一文件，请重新选择')
@@ -530,21 +764,30 @@ class Lab(Retest,Compare,Charts):
             if Path(out).exists():return self.notice('请使用新文件名，避免覆盖已有清单')
             job.update(out=out,source=str(self.manifest))
         for name in opts:
-            if name in self.eval_options:
-                h=self.eval_options[name];job['weights'].append(dict(key=h,path=str(self.eval_paths[h])))
+            h=self.eval_options[name]
+            job['weights'].append(dict(key=h,path=str(self.eval_paths[h])))
         path=self.private/'jobs'/(uid+'.json');write(path,job)
         def done():
             if mode=='predict':return self.open_result(job['out'])
             result=Path(job['out'])/('run.json' if mode=='train' else 'eval.json')
-            if mode=='train':self.checked.add(record_key(result))
+            if mode=='train':
+                self.checked.add(record_key(result))
+                if self.training_memo.get().strip()==memo:self.training_memo.set('')
             self.reload(record_key(result))
             if mode=='train':
                 self.reveal_chart(0)
                 self.focus_source(record_key(result))
-                self.target_box.set(self.option(read(result)['candidate_sha256']))
-                self.show('模型对比')
+                self.remember_model(read(result)['candidate_sha256'],'eval')
+                self.sync_models()
+                if self.monitor.active:self.monitor.finish(read(result))
             else:
                 self.history.selection_set(record_key(result));self.show('交叉复测')
-            self.notice('完成 · 留出集 '+score(read(result)['candidate'])+'    记录已保存到本机')
+            saved=read(result)
+            overlap=saved.get('known_overlap')
+            hint='    仅供回归对比' if overlap and overlap['train']+overlap['val'] else ''
+            self.notice('完成 · 测试集 '+score(saved['candidate'])+hint+'    记录已保存到本机')
         self.launch([self.home/'lab_engine.py',path],done)
-        if self.busy:self.show('运行日志')
+        if self.busy and mode=='train':
+            self.monitor.start(job,opts[0] if opts else '')
+            self.show('训练进度')
+        elif self.busy:self.show('运行日志')

@@ -114,6 +114,6 @@ def advice(row):
     delta,score,name = min(weak)
     item = current[name]
     if score==1 and delta>=0:
-        return '在独立留出集复评，检查新场景下的表现。'
+        return '在独立测试集复评，检查新场景下的表现。'
     note = f'「{name}」F1 下降 {-delta:.3f}' if delta<0 else f'「{name}」F1 最低（{score:.3f}）'
     return f"{note}，命中 {item['correct']}/{item['support']}。下一轮可补标不同来源的同类图，先在验证集检查效果。"

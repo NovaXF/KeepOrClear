@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, font as tkfont
 from typing import NamedTuple
-from lab_store import review
+from lab_store import review,memo_parts
 from ui_polish import WHITE, INK, MUTED, LINE, ACCENT, GREEN, ALT, RED, Hint, help_icon
 
 # Curated from the experiment reports. These edges describe comparisons, not checkpoint loads.
@@ -59,14 +59,14 @@ ARCHIVE_SCORES = {
     'T04':('0.837','十二分类新基线','重新划分相似图片组，冻结 SigLIP，训练双视图分类头。'),
     'T05':('0.8722','相对 T04    改对 11 张，改错 2 张','新增首尾裁剪视图，融合局部、几何和纹理特征。'),
     'T06':('0.8621','相对 T05    改对 2 张，改错 4 张','将原分类头与 32 个近邻的预测按 8∶2 融合。'),
-    'T07':('0.8773','相对 S06 智能模式    留出多答对 2 张','对视觉分数接近的图片，用 OCR 关键词纠错。'),
+    'T07':('0.8773','相对 S06 智能模式    测试集多答对 2 张','对视觉分数接近的图片，用 OCR 关键词纠错。'),
     'T08':('0.87225','相对 T05    改对 0 张，改错 0 张','比较多编码器、局部条带和高清整图三种视觉分支。')
 }
 REASONS = {
-    'T02': '同批留出比上轮融合少答对 1 张，保留原方案。',
-    'T06': '验证集的提升没有延续到留出集。命中少了 2 张，宏 F1 从 0.8722 降到 0.8621。',
+    'T02': '在同一批测试图片上，比上轮融合少答对 1 张，保留原方案。',
+    'T06': '验证集的提升没有延续到测试集。命中少了 2 张，宏 F1 从 0.8722 降到 0.8621。',
     'T07': '验证集要求至少多答对 1 张，实际从 311/350 降至 310/350，未达到升级条件。',
-    'T08': '验证集命中从 311/350 降到 310/350，留出集预测与 T05 完全相同。66 种组合均未达标。'
+    'T08': '验证集命中从 311/350 降到 310/350，测试集预测与 T05 完全相同。66 种组合均未达标。'
 }
 
 
@@ -113,6 +113,11 @@ class TreeHint(Hint):
             row(metrics,INK,10,True)
             row(comparison,ACCENT,10,True)
             row(change,MUTED,10,pad=(6,2))
+            if len(extra)>1:
+                stamp,body=extra[1]
+                tk.Frame(card,bg=LINE,height=1).pack(fill='x',pady=7)
+                row('备注    '+stamp,ACCENT,9,True)
+                row(' '.join(body.split())[:180],INK)
         if reason:
             tk.Frame(card,bg='#F5D9D6',height=1).pack(fill='x',pady=7)
             row(reason,RED)
@@ -220,6 +225,12 @@ def changes(lab, key, record):
         note = lab.tree_notes[key]
     if note:
         return '；'.join(note['changes'][:2])
+    if key in lab.runs and not record['config'].get('reason') and record['config'].get('blocks'):
+        from lab_batch import TITLES
+        cfg=record['config']
+        features=' + '.join(v for k,v in TITLES.items() if k in cfg['blocks'])
+        return features+(' · 人工标注加权' if cfg.get('human_weight') else '')
+    if key in lab.runs and record['config'].get('method'):return record['config']['method']
     return '目标 · '+record['config']['reason'] if record['config']['reason'] else '暂无改动说明'
 
 
@@ -238,7 +249,7 @@ def history(lab):
             f1,compare,description=ARCHIVE_SCORES[key]
             counts=tip[2]
             if group==12:
-                counts='训练 2,286 张    验证 350 张    留出 360 张'
+                counts='训练 2,286 张    验证 350 张    测试集 360 张'
             score=a['result'].split('/')
             metrics=tip[3]
             if len(score)==2 and all(t.isdigit() for t in score) and int(score[1]):
@@ -255,6 +266,8 @@ def history(lab):
     runs = sorted(lab.runs.items(),key=lambda item:item[1][0]['date'])
     ids = {a['weights'][0]:k for k,a in lab.archive.items()
            if a.get('weights') and k in ('T09','T10')}
+    from lab_batch import ARCH
+    ids.update({h:tag for h,tag in ARCH.items() if tag in lab.archive})
     for k,(r,_) in runs:
         ids.setdefault(r['candidate_sha256'],k)
     for k,(r,_) in runs:
@@ -267,7 +280,9 @@ def history(lab):
         if base and all(r['candidate'][m]<r['baseline'][m] for m in ('accuracy','macro_f1')):
             state = '双降'
         name = r['config']['method'] or k[:10]
-        add(13,k,parent,name,change.split('。')[0],state,details(r,change),False)
+        description=('AI 复盘 · ' if lab.tree_notes.get(k) else '')+change
+        if name.startswith(description+' · '):description=''
+        add(13,k,parent,name,change.split('。')[0],state,details(r,description),False)
     return groups
 
 
@@ -276,13 +291,18 @@ def details(r,change,key=''):
     n=cfg['split_counts']
     name=(key+'   '+HISTORY[key][2] if key in HISTORY else cfg['method'][:42])
     meta=f"{r['author'][:24]}   ·   {r['date'][:8]}   ·   {r['candidate_sha256'][:10]}"
-    counts=f"训练 {n['train']:,} 张    验证 {n['val']:,} 张    留出 {n['test']:,} 张"
+    counts=f"训练 {n['train']:,} 张    验证 {n['val']:,} 张    测试集 {n['test']:,} 张"
     metrics=f"准确率 {s['accuracy']:.2%}（{s['correct']}/{s['n']}）    宏 F1 {s['macro_f1']:.4f}"
+    if cfg.get('dimensions'):meta+=f"   ·   {cfg['dimensions']:,} 维"
+    if r.get('known_overlap') and sum(r['known_overlap'][split] for split in ('train','val')):metrics+='  ·  回归'
     comparison=''
     if r.get('baseline'):
         base=r.get('comparison') or r['baseline_sha256'][:8]
-        comparison=f"相对 {base}    改对 {r['fixed']} 张，改错 {r['regressed']} 张"
-    return name,meta,counts,metrics,comparison,change[:96]+('…' if len(change)>96 else '')
+        relation='相对' if key else '相对父模型'
+        comparison=f"{relation} {base}    改对 {r['fixed']} 张，改错 {r['regressed']} 张"
+    tip=(name,meta,counts,metrics,comparison,change[:96]+('…' if len(change)>96 else ''))
+    memo=memo_parts(r)
+    return tip+('',memo) if memo else tip
 
 
 
@@ -485,6 +505,9 @@ class Overview:
             self.hover.nodes[box]=tip
             badge=k if k in spine else k[:4]
             label=name[len(k):].strip() if k in spine else name
+            if k in self.lab.runs and ' · ' in label:
+                title_part,stamp=label.rsplit(' · ',1)
+                if stamp==self.lab.runs[k][0]['date'][4:15]:label=title_part
             rounded(c,x-72*z,y-16*z,46*z,32*z,6*z,'#E7F0FF' if primary else '#EFF3F7')
             c.create_text(x-49*z,y,text=fit(badge,title,44*z),font=title,fill=ACCENT if primary else MUTED)
             c.create_text(x+23*z,y,text=fit(label,title,99*z),font=title,fill=INK)

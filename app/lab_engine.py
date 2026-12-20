@@ -65,7 +65,7 @@ def metrics(pred,y):
     return dict(n=len(y),correct=int(cm.diag().sum()),accuracy=float(cm.diag().sum())/len(y),
                 macro_f1=float(f1[support>0].mean()),matrix=cm.tolist())
 def progress(stage,**fields):
-    if fields.get('loss'):print('已处理训练步',fields['loss'][-1][0],flush=True)
+    print('@progress '+json.dumps(dict(stage=stage,**fields),allow_nan=False),flush=True)
 
 def run(job):
     from time import monotonic

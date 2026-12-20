@@ -60,7 +60,7 @@ class Studio:
         self.log=tk.Text(p,wrap='word',state='disabled',relief='flat',bg=BG,fg=INK,padx=14,pady=12)
         self.log.pack(fill='both',expand=True)
         if team:self.reload()
-        self.show(next(iter(self.pages)))
+        self.show('模型训练' if team else next(iter(self.pages)))
         if not team and self.manifest:
             self.check()
         self.timer=self.host.after(100,self.poll)
@@ -85,7 +85,7 @@ class Studio:
             self.refresh_board()
 
     def local_pages(self):
-        p=self.page('1   准备数据','检查当前批次','此页保留早期七分类工具。当前 13 类模型请使用顶部「训练与复测」。')
+        p=self.page('1   准备数据','检查当前批次','此页保留早期七分类工具。当前 13 类模型请使用顶部「模型训练」。')
         self.source=line(p,'',11,True,wraplength=760)
         self.pilot=tk.BooleanVar()
         self.demo=tk.BooleanVar()
@@ -120,7 +120,7 @@ class Studio:
         action(bar,'评价验证集',lambda:self.evaluate('val'),True)
         action(bar,'最终测试',lambda:self.evaluate('test'))
         action(bar,'导出实验图表',self.report)
-        p=self.page('批量预测','给图片生成建议','预测另存到新清单，保留人工标注。13 类预测在「训练与复测」中。')
+        p=self.page('批量预测','给图片生成建议','预测另存到新清单，保留人工标注。13 类预测在「模型训练」中。')
         self.view_choice(p)
         bar=box(p)
         action(bar,'选择七分类权重并预测',self.predict,True)
@@ -191,7 +191,7 @@ class Studio:
 
 
     def build_board(self):
-        p=self.page('团队看板','团队看板','按固定参考集准确率排序，同分看宏 F1。个人留出只与自己的起点比较。')
+        p=self.page('团队看板','团队看板','按固定参考集准确率排序，同分看宏 F1。个人测试集只与自己的起点比较。')
         bar=box(p)
         action(bar,'刷新记录',self.refresh_board)
         action(bar,'如何同步到 GitHub',self.help_share)
@@ -293,7 +293,7 @@ class Studio:
             area.insert('end',body)
             area.config(state='disabled')
         lines=[row['author']+'   ·   '+cfg['method'],cfg.get('reason',''),advice(row)]
-        for key,title in [('team','团队参考'),('personal','个人留出')]:
+        for key,title in [('team','团队参考'),('personal','个人测试集')]:
             if key not in row:continue
             group=row[key]
             lines.append('\n'+title)
@@ -303,7 +303,7 @@ class Studio:
                     lines.append(f"{name}     {s['correct']}/{s['n']}     准确率 {s['accuracy']:.2%}     宏 F1 {s['macro_f1']:.3f}")
             if 'fixed' in group:
                 lines.append(f"改对 {group['fixed']} 张    改错 {group.get('regressed','—')} 张")
-        lines.append('\n发布前请用独立人工留出集复评。共享分数来自成员记录，未在本机重新验证。')
+        lines.append('\n发布前请用独立人工测试集复评。共享分数来自成员记录，未在本机重新验证。')
         tab('效果对比','\n'.join(lines))
         for key,title in [('team','团队分类表现'),('personal','个人分类表现')]:
             if key not in row:continue
@@ -316,7 +316,7 @@ class Studio:
                 lines.append(f'{k}      {detail}')
             tab(title,'\n'.join(lines))
         counts=cfg.get('split_counts',{})
-        params=[f"训练 / 验证 / 留出     {counts.get('train','—')} / {counts.get('val','—')} / {counts.get('test','—')}",
+        params=[f"训练 / 验证 / 测试集     {counts.get('train','—')} / {counts.get('val','—')} / {counts.get('test','—')}",
                 f"学习率   {cfg.get('learning_rate','—')}       正则化   {cfg.get('regularization','—')}       最佳步   {row.get('best_step','—')}",
                 '权重 SHA-256    '+row['candidate_sha256'],'',json.dumps(cfg,ensure_ascii=False,indent=2)]
         tab('训练参数','\n'.join(params))
