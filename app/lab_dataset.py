@@ -80,26 +80,36 @@ def assign(rows,fingerprints,percent,similar):
     return dict(zip(SPLITS,totals))
 
 def prepare(request,folder):
-    from team_learning import BASE,torch,verified_rows,close_signature
+    from team_learning import verified_rows,close_signature
+    from lab_reference import create,exclusion
     spec=read(request)
-    percent=ratios(spec['ratios'])
+    creating=spec.get('create_reference',False)
     selected=[]
     for source in spec['sources']:
         path=Path(source['path'])
+        if creating and 'indices' not in source:
+            from album import check_photo_path
+            check_photo_path(str(path))
         rows=read_manifest(path)
         if sha(path)!=source['sha256']:raise ValueError('标注已变化，请返回训练数据管理刷新选图')
-        selected.extend(rows[i] for i in source['indices'])
-    bench=BASE/'团队对照.pt'
-    bench_hash=sha(bench)
-    print(f'已选择 {len(selected)} 张，正在检查重复、相似图和团队对照集重合。',flush=True)
-    rows,prints,excluded=verified_rows(selected,torch.load(bench,map_location='cpu',weights_only=True))
+        if creating and 'indices' not in source:selected.extend(rows)
+        else:selected.extend(rows[i] for i in source['indices'])
+    if creating:
+        create(folder,spec['name'],selected)
+        return
+    percent=ratios(spec['ratios'])
+    bench=info=None
+    if spec.get('exclude_reference'):
+        bench,info=exclusion(spec['exclude_reference'])
+    print(f'已选择 {len(selected)} 张，正在检查重复和相似图。',flush=True)
+    rows,prints,excluded=verified_rows(selected,bench)
     counts=assign(rows,prints,percent,close_signature)
     folder.mkdir(parents=True,exist_ok=False)
     snapshot=folder/'本轮数据划分.csv'
     save_manifest(snapshot,rows)
     sources=[{k:v for k,v in source.items() if k!='indices'} for source in spec['sources']]
     write(folder/'计划.json',dict(name=spec['name'],ratios=percent,sources_local=sources,
-          input_count=len(selected),team_benchmark_sha256=bench_hash,split_counts=counts,
+          input_count=len(selected),excluded_reference=info,split_counts=counts,
           snapshot_sha256=sha(snapshot),excluded_counts=dict(excluded)))
     print('已保存方案',counts,flush=True)
 

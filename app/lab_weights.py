@@ -150,11 +150,13 @@ class WeightLibrary:
         self.summary=label(tools,'',ACCENT)
         act(tools,'空间占用',self.space,right=True)
         act(tools,'重新扫描',lab.reload,right=True)
+        self.import_button=act(tools,'导入权重',lab.import_pt,right=True)
         self.only=tk.BooleanVar()
         ttk.Checkbutton(tools,text='只看收藏',variable=self.only,command=self.refresh).pack(side='right',padx=9)
         foot=bar()
         foot.pack_configure(side='bottom')
         self.train=act(foot,'继承训练',lambda:self.use('train'),True)
+        self.compare=act(foot,'加入对比',self.add_compare)
         self.evaluate=act(foot,'复测',lambda:self.use('eval'))
         self.star=act(foot,'收藏',self.favorite)
         self.locate=act(foot,'定位文件',self.reveal)
@@ -244,14 +246,40 @@ class WeightLibrary:
         if ids:self.tree.selection_set(keep if keep in ids else ids[0])
         self.selected()
 
+    def select_weight(self,h):
+        if h not in self.stars:self.only.set(False)
+        self.lab.show('权重管理')
+        if not self.tree.exists(h):
+            self.tree.selection_set(())
+            self.selected()
+            return self.lab.notice('未找到此权重，请重新扫描或同步团队权重')
+        self.tree.selection_set(h)
+        self.tree.focus(h)
+        self.tree.see(h)
+        self.selected()
+
+    def comparison_record(self,h):
+        # The training list is ordered newest first. Keep the current record on a round trip.
+        matches=[k for k,r in self.lab.records.items() if r['candidate_sha256']==h]
+        current=next(iter(self.lab.library.selection()),None)
+        return current if current in matches else next(iter(matches),None)
+
+    def add_compare(self):
+        tag=self.comparison_record(self.key())
+        if tag is not None:self.lab.compare_archive(tag)
+
     def selected(self,event=None):
         h=self.key();row=self.rows.get(h)
         allowed=bool(row and not self.busy)
+        comparable=bool(row and self.comparison_record(h) is not None)
+        self.compare.config(state='normal' if allowed and comparable else 'disabled')
+        self.import_button.config(state='disabled' if self.busy else 'normal')
         for w in (self.star,self.locate,self.share,self.remove):w.config(state='normal' if allowed else 'disabled')
         for w in (self.train,self.evaluate):w.config(state='normal' if allowed and h in self.lab.eval_paths else 'disabled')
         self.star.config(text='取消收藏' if h in self.stars else '收藏')
         if not row:
-            self.detail.config(text='暂无收藏' if self.only.get() else '没有找到权重，可点击「同步团队权重」。')
+            empty='暂无收藏' if self.only.get() else '没有找到权重，可点击「同步团队权重」。'
+            self.detail.config(text='请选择一份权重' if self.tree.get_children() else empty)
             return
         files,child,*_=row
         why=''
@@ -261,7 +289,9 @@ class WeightLibrary:
         if why:self.remove.config(state='disabled')
         if h in self.cloud or h not in ARCH and not any(r['candidate_sha256']==h and p.is_relative_to(self.lab.private/'train') for r,p in self.lab.runs.values()):
             self.share.config(state='disabled')
-        self.detail.config(text=str(files[0])+('\n'+why if why else '')+('\n双击查看所有副本' if len(files)>1 else ''))
+        hints=[why,'双击查看所有副本' if len(files)>1 else '']
+        if not comparable:hints.append('缺少可对比的训练摘要'+('，可单独复测' if h in self.lab.eval_paths else ''))
+        self.detail.config(text=str(files[0])+'\n'+'  ·  '.join(filter(None,hints)))
 
     def use(self,mode):
         h=self.key()

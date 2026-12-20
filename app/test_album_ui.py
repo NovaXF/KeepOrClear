@@ -148,8 +148,8 @@ class AlbumInterfaceTests(TestCase):
 
 
     def test_all_theme_contrasts(self):
-        from album_colors import contrast,text_on,CARDS
-        self.assertEqual(len(CARDS),37)
+        from album_colors import contrast,text_on
+        self.assertEqual(len(PALETTES),14)
         for name,p in PALETTES.items():
             with self.subTest(theme=name):
                 for fg,bgs in [(p.ink,[p.panel,p.field,p.selected,p.bg]),
@@ -177,22 +177,22 @@ class AlbumInterfaceTests(TestCase):
         self.assertEqual(c.theme_button.master.winfo_children(),[c.theme_button])
         c.theme_button.invoke()
         picker = c.chooser
-        picker.preview('蜂蜜黑金')
-        self.assertEqual(c.theme_name,'蜂蜜黑金')
-        self.assertIn('蜂蜜黑金',c.theme_button['text'])
-        picker.star('蜂蜜黑金')
+        picker.preview('黑白胶片')
+        self.assertEqual(c.theme_name,'黑白胶片')
+        self.assertIn('黑白胶片',c.theme_button['text'])
+        picker.star('黑白胶片')
         picker.group.current(3)
         picker.draw()
-        self.assertEqual(picker.names,['蜂蜜黑金'])
+        self.assertEqual(picker.names,['黑白胶片'])
         picker.cancel()
         self.assertEqual(c.theme_name,original)
         self.assertIn(original,c.theme_button['text'])
         c.open_themes()
-        self.assertIn('蜂蜜黑金',c.chooser.stars)
-        c.chooser.preview('森林云海')
+        self.assertIn('黑白胶片',c.chooser.stars)
+        c.chooser.preview('松林绿')
         c.chooser.apply()
         self.assertEqual(load_json(self.data/'settings.json'),
-                         dict(theme='森林云海',mode='smart',favorite_themes=['蜂蜜黑金']))
+                         dict(theme='松林绿',mode='smart',favorite_themes=['黑白胶片']))
 
     def test_settings_connects_and_returns_to_album(self):
         c = self.client

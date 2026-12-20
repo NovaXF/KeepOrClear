@@ -32,7 +32,7 @@ def validate(r,training):
         overlap=r.get('known_overlap')
         if overlap is not None:
             check(isinstance(overlap,dict) and all(type(overlap.get(k))==int and 0<=overlap[k]<=r['candidate']['n'] for k in ('train','val','test')))
-        check(isinstance(r['batch_id'],str) and r['batch_id']==r['date'] and r['dataset_kind'] in ('历史人工回归','个人留出'))
+        check(isinstance(r['batch_id'],str) and r['batch_id']==r['date'] and r['dataset_kind'] in ('历史人工回归','个人留出','自定义对照集'))
     if training:
         c=r['config']
         check(all(isinstance(c[k],str) for k in ('method','reason')))

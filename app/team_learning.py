@@ -91,7 +91,8 @@ def close_signature(a,b):
             (a[0]^b[0]).bit_count()<=4 and (a[1]^b[1]).bit_count()<=4)
 
 
-def verified_rows(raw, bench):
+def verified_rows(raw, bench=None):
+    if bench is None:bench={'hashes':(), 'fingerprints':()}
     unique = {}
     blocked_hashes = set(bench['hashes'])
     counts = Counter()
@@ -198,38 +199,32 @@ def split_counts(subsets):
 
 def plan_training(sources,folder):
     raw,inputs = read_sources(sources)
-    bench_path = BASE/'团队对照.pt'
-    bench_hash = sha(bench_path)
-    bench = torch.load(bench_path,map_location='cpu',weights_only=True)
     print(f'正在检查 {len(inputs)} 个批次，共 {len(raw)} 条记录。',flush=True)
-    rows,fingerprints,excluded = verified_rows(raw,bench)
+    rows,fingerprints,excluded = verified_rows(raw)
     subsets = partition(rows,fingerprints)
     folder.mkdir(parents=True,exist_ok=False)
     snapshot = folder/'本轮数据划分.csv'
     save_manifest(snapshot,rows)
     write(folder/'计划.json',{'sources_local':inputs,'input_count':len(raw),
-                            'team_benchmark_sha256':bench_hash,'split_counts':split_counts(subsets),
+                            'split_counts':split_counts(subsets),
                             'snapshot_sha256':sha(snapshot),'excluded_counts':dict(excluded)})
     print(f"已准备 {len(rows)} 张图。训练 {len(subsets['train'])} 张，验证 {len(subsets['val'])} 张，个人测试集 {len(subsets['test'])} 张。",flush=True)
 
 
 def train(source,out,method,reason,starting, encode_rows=encode, plan=None, author=None):
     model,prior_hash = checkpoint(starting)
-    bench_path = BASE/'团队对照.pt'
-    bench = torch.load(bench_path,map_location='cpu',weights_only=True)
-    bench_hash = sha(bench_path)
     if plan is None:
         raw,inputs = read_sources([source])
-        rows,fingerprints,excluded = verified_rows(raw,bench)
+        rows,fingerprints,excluded = verified_rows(raw)
         partition(rows,fingerprints)
         input_count = len(raw)
     else:
         planned = load(plan/'计划.json')
         inputs = planned['sources_local']
         snapshot = plan/'本轮数据划分.csv'
-        if (bench_hash!=planned['team_benchmark_sha256'] or sha(snapshot)!=planned['snapshot_sha256']
+        if (sha(snapshot)!=planned['snapshot_sha256']
                 or any(sha(item['path'])!=item['sha256'] for item in inputs)):
-            raise ValueError('清单或团队参考已变化，请重新准备数据。')
+            raise ValueError('清单已变化，请重新准备数据。')
         rows = read_manifest(snapshot)
         excluded = Counter(planned['excluded_counts'])
         input_count = planned['input_count']
@@ -241,7 +236,7 @@ def train(source,out,method,reason,starting, encode_rows=encode, plan=None, auth
         write(out/'成员.json',author)
     config = {'method':method,'reason':reason,'source_sha256':inputs[0]['sha256'] if len(inputs)==1 else None,
               'source_fingerprints':[item['sha256'] for item in inputs],'pipeline':PIPELINE,
-              'baseline_sha256':prior_hash,'team_benchmark_sha256':bench_hash,'input_count':input_count,
+              'baseline_sha256':prior_hash,'input_count':input_count,
               'sources_local':inputs,'unit_sample_weight':1,'steps':80,'learning_rate':.008,
               'regularization':.20,'partition_seed':42701,
               'selection':'0.55 × Accuracy + 0.45 × 宏 F1，使用个人验证集'}
@@ -274,14 +269,12 @@ def train(source,out,method,reason,starting, encode_rows=encode, plan=None, auth
     torch.save(candidate,saved)
     torch.testing.assert_close(new_logits,model_logits(base,cues,candidate))
     personal = compare(baseline,new_logits,{i:targets[i] for i in subsets['test']})
-    team = compare(model_logits(bench['base'],bench['cues'],model),
-                   model_logits(bench['base'],bench['cues'],candidate),dict(enumerate(bench['labels'])))
-    result = {'personal':personal,'team':team,'recommended':improved(team,personal),
+    # Personal-only runs cannot qualify for the legacy team leaderboard.
+    result = {'personal':personal,'recommended':False,
               'candidate_sha256':sha(saved),'best_step':head['step'],'curve':curve}
     write(out/'对比结果.json',result)
     render_report(out,config,result)
-    print(f"团队参考集 {team['baseline']['correct']} → {team['candidate']['correct']} / {team['candidate']['n']}，"
-          f"个人测试集 {personal['baseline']['correct']} → {personal['candidate']['correct']} / {personal['candidate']['n']}",flush=True)
+    print(f"个人测试集 {personal['baseline']['correct']} → {personal['candidate']['correct']} / {personal['candidate']['n']}",flush=True)
     print('建议提交候选模型' if result['recommended'] else '本轮暂不建议提交，报告已保留',flush=True)
 
 
@@ -304,19 +297,19 @@ def render_report(out,config,result):
              f"训练/验证/个人测试集数量　{' / '.join(str(n) for n in config['split_counts'].values())}。", '',
              '| 评估集 | 原正确数 → 新正确数 | 正确率变化 | 原宏 F1 → 新宏 F1 | 改对 / 改错 |',
              '| --- | ---: | ---: | ---: | ---: |']
-    for title,key in [('个人测试集','personal'),('固定团队参考','team')]:
+    for title,key in [('个人测试集','personal')]:
         group=result[key];old=group['baseline'];new=group['candidate']
         parts.append(f"| {title} | {old['correct']} → {new['correct']} / {new['n']} | {100*group['accuracy_delta']:+.2f} 个百分点 | {old['macro_f1']:.3f} → {new['macro_f1']:.3f} | {group['fixed']} / {group['regressed']} |")
-    parts.extend(['',f'宏 F1 对该评估集中出现的类别取平均。团队参考集是一批固定样本，用于对比，发布前应由负责人用独立人工测试集再验一次。','',
-                  '| 类别 | 团队参考图数 | 原 F1 | 新 F1 |','| --- | ---: | ---: | ---: |'])
-    for category,values in result['team']['baseline']['per_class'].items():
-        new = result['team']['candidate']['per_class'][category]
+    parts.extend(['',f'宏 F1 对该评估集中出现的类别取平均。发布前应由负责人用独立人工测试集再验一次。','',
+                  '| 类别 | 个人测试图数 | 原 F1 | 新 F1 |','| --- | ---: | ---: | ---: |'])
+    for category,values in result['personal']['baseline']['per_class'].items():
+        new = result['personal']['candidate']['per_class'][category]
         parts.append(f"| {category} | {values['support']} | {values['f1']:.3f} | {new['f1']:.3f} |")
     parts.extend(['','## 训练与复现信息','',*[f'- {k}　{v}' for k,v in details]])
     parts.extend(['','[训练曲线及逐类明细](对比结果.json) · [候选模型](候选模型.pt)'])
     (out/'训练报告.md').write_text('\n'.join(parts)+'\n',encoding='utf8')
     comparison = []
-    for title,key in [('个人测试集','personal'),('固定团队参考','team')]:
+    for title,key in [('个人测试集','personal')]:
         group=result[key];old=group['baseline'];new=group['candidate']
         colour = 'good' if group['accuracy_delta']>0 else 'bad' if group['accuracy_delta']<0 else ''
         comparison.append(f"<tr><th>{title}</th><td>{old['correct']} → {new['correct']} / {new['n']}</td>"
@@ -324,8 +317,8 @@ def render_report(out,config,result):
                           f"<td>{old['macro_f1']:.3f} → {new['macro_f1']:.3f}</td>"
                           f"<td>{group['fixed']} / {group['regressed']}</td></tr>")
     detail = []
-    for category,old in result['team']['baseline']['per_class'].items():
-        new = result['team']['candidate']['per_class'][category]
+    for category,old in result['personal']['baseline']['per_class'].items():
+        new = result['personal']['candidate']['per_class'][category]
         old_score,new_score = (f"{old['f1']:.3f}",f"{new['f1']:.3f}") if old['support'] else ('—','—')
         detail.append(f"<tr><th>{escape(category)}</th><td>{old['support']}</td>"
                       f"<td>{old_score}</td><td>{new_score}</td></tr>")
@@ -340,7 +333,7 @@ td,th{{border-bottom:1px solid #dce2ed;padding:10px;text-align:left}}thead{{back
 <table><thead><tr><th>评估集</th><th>正确数</th><th>正确率变化</th><th>宏 F1</th><th>改对 / 改错</th></tr></thead>
 <tbody>{''.join(comparison)}</tbody></table>
 <p>训练 / 验证 / 个人测试集：{' / '.join(str(n) for n in config['split_counts'].values())} 张。最佳训练步：{result['best_step']}。</p>
-<h2>团队参考集的分类效果</h2>
+<h2>个人测试集的分类效果</h2>
 <table><thead><tr><th>类别</th><th>参考图数</th><th>原 F1</th><th>新 F1</th></tr></thead><tbody>{''.join(detail)}</tbody></table>
 <p>宏 F1 按评估中实际出现的类别平均。发布前由负责人在独立人工测试集复评。</p>
 <h2>训练与复现信息</h2>

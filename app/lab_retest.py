@@ -16,6 +16,8 @@ def dataset_label(kind):
 
 class Retest:
     def eval_choices(self,old_paths):
+        from lab_reference import catalog
+        self.plans.update(catalog(self.private))
         self.eval_paths=dict(self.paths)
         self.eval_options=dict(self.options)
         for key,tag in ARCH.items():
@@ -105,15 +107,15 @@ class Retest:
         first=rows[0]
         name=lambda r:ARCH.get(r['candidate_sha256'],r['candidate_sha256'][:10])
         w=tk.Toplevel(self.window);w.title('同批复测结果');w.geometry('875x560');w.configure(bg=WHITE,padx=18,pady=14)
-        text(w,f"{dataset_label(first['dataset_kind'])}   ·   {first['candidate']['n']} 张    /    {first['author']}    /    {first['test_version'][:10]}",13,True).pack(anchor='w')
+        text(w,f"{first.get('reference_name') or dataset_label(first['dataset_kind'])}   ·   {first['candidate']['n']} 张    /    {first['author']}    /    {first['test_version'][:10]}",13,True).pack(anchor='w')
 
         hints=[]
         for r in rows:
-            if r['candidate_sha256'] not in ARCH and r.get('ancestor') not in ARCH:continue
+            if r['candidate_sha256'] not in ARCH and r.get('ancestor') not in ARCH and r['dataset_kind']!='自定义对照集':continue
             a=r.get('known_overlap')
-            hints.append(name(r)+(' · '+ARCH[r['ancestor']]+' 来源' if r.get('ancestor') in ARCH and r['candidate_sha256'] not in ARCH else '')+('  原训练 / 验证 / 测试重合数未知' if not a else f"  与原训练重合 {a['train']} 张，验证 {a['val']} 张，测试 {a['test']} 张"))
+            hints.append(name(r)+(' · '+ARCH[r['ancestor']]+' 来源' if not r.get('local_overlap') and r.get('ancestor') in ARCH and r['candidate_sha256'] not in ARCH else '')+('  无可核实的原始划分，重合数未知' if not a else f"  与原训练重合 {a['train']} 张，验证 {a['val']} 张，测试 {a['test']} 张"))
         if hints:
-            text(w,'\n'.join(hints)+'\n仅按图片哈希核对。参与训练或验证的图片不能作为独立测试。',9,color='#985020',justify='left').pack(anchor='w',pady=3)
+            text(w,'\n'.join(hints)+'\n仅核对可用快照中的相同图片，不覆盖近似图或完整继承链。参与训练或验证的图片不能作为独立测试。',9,color='#985020',justify='left').pack(anchor='w',pady=3)
         cols=['权重','正确数','准确率','宏 F1','相对对照','改对','改错']
         t=ttk.Treeview(w,columns=cols,show='headings',height=min(5,len(rows)),style='Lab.Treeview')
         for col in cols:t.heading(col,text=col);t.column(col,width=100,anchor='center')

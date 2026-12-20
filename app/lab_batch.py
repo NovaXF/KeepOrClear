@@ -2,7 +2,7 @@
 import csv,sys,os,hashlib,json
 from pathlib import Path
 import lab_engine as e
-from album import annotation_category,read_manifest
+from album import annotation_category,read_manifest,check_photo_path
 ROOT=Path(__file__).resolve().parents[1]
 T09='7053aea2fb70d90d91d2ca7c8c876b78bdbc8d3cb8259ae9c53ac08173dc8bed'
 T10='20bc1364a8b45a7dfaa233017cb4ff51c9bfd67e0a0ac7870a7785be6d665fb2'
@@ -161,8 +161,23 @@ def overlap(key,rows):
         return {part:sum(saved.get(h)==part for h in hashes) for part in ('train','val','test')}
     except (KeyError,OSError,ValueError,csv.Error):return None
 
+def local_overlap(key, rows, private):
+    for file in (private/'train').glob('*/run.json'):
+        try:
+            if e.read(file)['candidate_sha256'] != key:continue
+            folder=Path(e.read(file.parent/'local.json')['plan'])
+            check_photo_path(str(folder))
+            if folder.resolve().parent != (private.parent/'training-plans').resolve():continue
+            snap=folder/'本轮数据划分.csv'
+            if e.sha(snap)!=e.read(folder/'计划.json')['snapshot_sha256']:continue
+            saved={r['sha256']:r['split'] for r in read_manifest(snap)}
+            return {part:sum(saved.get(r['sha256'])==part for r in rows) for part in ('train','val','test')}
+        except (OSError,ValueError,KeyError,TypeError):continue
+    return None
+
 def run(job):
     rows=dataset(job)
+    plan={} if job.get('historical') else e.read(Path(job['plan'])/'计划.json')
     y=torch.tensor([e.NAMES.index(annotation_category(r['label'])) for r in rows])
     version=hashlib.sha256(json.dumps(sorted((r['sha256'],annotation_category(r['label'])) for r in rows)).encode()).hexdigest()
     weights=job['weights']
@@ -177,6 +192,11 @@ def run(job):
         record=dict(pipeline=e.PIPE,labels=e.NAMES,author=job['author'],date=dest.name,test_version=version,
                     batch_id=dest.name,ancestor=origins.get(k),known_overlap=overlap(origins.get(k,k),rows),model_type=ARCH.get(k,'工作台'),candidate_sha256=k,candidate=e.metrics(p,y),
                     dataset_kind='历史人工回归' if job.get('historical') else '个人留出',baseline_sha256=None)
+        if plan.get('kind')=='reference':
+            record.update(dataset_kind='自定义对照集',reference_name=plan['name'])
+            own=local_overlap(k,rows,dest.parent.parent)
+            if own is not None:
+                record.update(known_overlap=own,local_overlap=True)
         if base and k!=base:
             b=results[base]
             record.update(baseline_sha256=base,baseline=e.metrics(b,y),fixed=int(((b!=y)&(p==y)).sum()),regressed=int(((b==y)&(p!=y)).sum()))

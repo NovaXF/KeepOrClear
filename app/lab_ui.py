@@ -107,6 +107,7 @@ class Lab(Retest,Compare,Charts):
     def compare_archive(self,tag):
         if tag in self.records:
             self.checked.add(tag)
+            self.library.focus(tag)
             self.library.selection_set(tag)
             self.library.see(tag)
             self.reveal_chart(0)
@@ -172,7 +173,7 @@ class Lab(Retest,Compare,Charts):
         self.actions.pack(side='right',padx=5)
         self.action_menu=tk.Menu(self.actions,tearoff=False,postcommand=self.fill_actions)
         self.actions.configure(menu=self.action_menu)
-        self.open_btn=button(bar,'定位权重',self.locate)
+        self.open_btn=button(bar,'管理此权重',self.manage_weight)
         self.open_btn.pack(side='right',padx=7)
         button(bar,'完整档案',self.inspect).pack(side='right')
     def fill_actions(self):
@@ -181,14 +182,8 @@ class Lab(Retest,Compare,Charts):
         menu.delete(0,'end')
         r=self.current()
         h=self.selected_weight()
-        if h in self.eval_paths:
-            menu.add_command(label='基于此模型训练',command=lambda:self.open_model(h,'train'))
-        if h in self.eval_paths:
-            menu.add_command(label='交叉复测',command=lambda:self.open_model(h,'eval'))
         if h:
             menu.add_command(label='查看复测历史',command=lambda:self.model_history(h))
-        if self.library.selection() and self.library.selection()[0] in self.records:
-            menu.add_command(label='加入模型对比',command=lambda:self.compare_archive(self.library.selection()[0]))
         if r:
             if h in self.paths:
                 menu.add_command(label='批量预测并另存',command=self.predict_lab)
@@ -196,7 +191,6 @@ class Lab(Retest,Compare,Charts):
             menu.add_command(label='复制 AI 复盘材料',command=lambda:self.copy_prompt(r))
             menu.add_command(label='导入 AI 复盘',command=self.import_note)
             menu.add_separator()
-        menu.add_command(label='导入权重',command=self.import_pt)
         menu.add_command(label='重新扫描',command=self.reload)
         menu.add_command(label='如何共享',command=self.help_lab)
         menu.add_command(label='历史报告',command=lambda:show_history(self.window))
@@ -304,22 +298,24 @@ class Lab(Retest,Compare,Charts):
         return self.runs[ids[0]][0] if ids and ids[0] in self.runs else None
     def selected(self,event=None):
         a=self.archived();r=self.current()
-        if a:caption='定位权重' if len(a['local'])==1 else '查看权重文件' if a['local'] else '定位记录'
-        else:caption='定位权重' if r and r['candidate_sha256'] in self.paths else '复制索取信息'
+        if a:caption='管理此权重' if self.selected_weight() and a['local'] else '查看档案' if a['local'] else '定位记录'
+        else:caption='管理此权重' if r and r['candidate_sha256'] in self.eval_paths else '复制索取信息'
         self.open_btn.config(text=caption,state='normal' if a or r else 'disabled')
         self.show_note()
         key=next(iter(self.library.selection()),None)
         if key in self.checked and key not in self.group_keys():self.focus_source(key)
         if {3,4}.intersection(self.modes()):self.redraw_compare(False)
-    def locate(self):
+    def manage_weight(self):
         a=self.archived()
         if a:
-            if len(a['local'])>1:return self.open_archive(a)
-            return reveal(a['local'][0] if a['local'] else a['path'])
+            if not a['local']:return reveal(a['path'])
+            h=self.selected_weight()
+            if not h:return self.open_archive(a)
+            return self.weight_library.select_weight(h)
         r=self.current()
         if not r:return self.notice('请先选择一份记录')
         h=r['candidate_sha256']
-        if h in self.paths:return reveal(self.paths[h])
+        if h in self.eval_paths:return self.weight_library.select_weight(h)
         self.window.clipboard_clear();self.window.clipboard_append(f"{r['author']}，请发我「{r['config']['method']}」的权重用于复测，SHA-256 为 {h}")
         self.notice('索取信息已复制，可粘贴到聊天软件')
     def import_pt(self):
@@ -332,6 +328,8 @@ class Lab(Retest,Compare,Charts):
             if h not in self.paths:shutil.copyfile(path,dest)
             match=next((k for k,(r,p) in self.runs.items() if r['candidate_sha256']==h),None)
             self.reload(match)
+            if self.active_page=='权重管理':
+                return self.weight_library.select_weight(h)
             mode=self.training_mode if self.active_page=='模型训练' else 'eval'
             self.open_model(h,mode)
             self.notice('已选中导入的权重，运行时将校验格式')

@@ -63,7 +63,7 @@ class AlbumClient(AlbumPages):
         settings = load_json(DATA / 'settings.json')
         self.theme_name = str(settings.get('theme',''))
         if self.theme_name not in PALETTES:
-            self.theme_name = '海军蓝金'
+            self.theme_name = '抹茶石墨'
         self.colors = PALETTES[self.theme_name]
         self.scan_stop = Event()
         self.groups = {}

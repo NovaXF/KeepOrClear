@@ -58,22 +58,12 @@ class Palette(NamedTuple):
 
 LEGACY = {
     '松林绿': Palette('#f1f5f2','#ffffff','#f7faf8','#d2e1d8','#1b332a','#52685f','#236747','#195439','#d8f3dc','#ffffff','#b53730'),
-    '晴空蓝': Palette('#f3f6fa','#ffffff','#f9fbfe','#d8e1ec','#0f172a','#526274','#2563eb','#1d4ed8','#dceeff','#ffffff','#bf3027'),
-    '雾紫': Palette('#f1f0f5','#ffffff','#faf9fd','#dbd9e9','#262638','#615f78','#53589b','#414582','#e4e4fa','#ffffff','#b02f51'),
     '暖砂': Palette('#f3eee6','#fffcf7','#fbf7f0','#dfd5c8','#3a3430','#706254','#84572b','#694321','#f3e3cb','#ffffff','#aa3623'),
-    '深海夜色': Palette('#0f172a','#172033','#1f2937','#3c4c64','#e5eefb','#acbed4','#7ccaff','#a6ddff','#294668','#0f172a','#ff9991'),
 }
 
 
 PALETTES = {name:build_card(name,Palette) for name in CARDS}
 for name,old in LEGACY.items():
-    if name == '深海夜色':
-        accent = action_fill(old.accent,dark=True)
-        PALETTES[name] = old._replace(rail='#060d17',panel='#324862',field='#162339',
-            border='#57738d',highlight=old.accent,stage='#080e19',accent=accent,
-            on_accent=text_on(accent),hover=mix(accent,'#000000',.12),
-            danger=action_fill(old.danger,dark=True),muted='#c1d4ea')
-        continue
     PALETTES[name] = old._replace(rail=old.ink,highlight=old.selected,stage=old.bg,
         muted=legible(old.muted,[old.bg,old.panel,old.selected,old.field]))
 

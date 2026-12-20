@@ -73,7 +73,7 @@ class Picker:
         self.plan_paths={}
         top=strip(p)
         label(top,'训练数据管理',True,size=15).pack(side='left')
-        help_icon(top,'预设从全部批次的已确认图片中按类去重抽取，数量不足时全选。上限为划分前总数。切换预设可撤销，保存时排除团队对照图等不合格图片。').pack(side='left',padx=5)
+        help_icon(top,'预设从全部批次的已确认图片中按类去重抽取，数量不足时全选。上限为划分前总数。切换预设可撤销，默认不使用对照集，可在对照集管理中设置排除范围。').pack(side='left',padx=5)
         btn(top,'返回标注',lab.back,side='right')
         self.plan=ttk.Combobox(top,state='readonly',width=30,values=[DRAFT])
         self.plan.current(0)
@@ -109,6 +109,13 @@ class Picker:
         side=tk.Frame(p,bg=WHITE,width=204)
         side.pack(side='right',fill='y',padx=(12,0))
         side.pack_propagate(False)
+        from lab_reference import manage
+        self.reference=None
+        self.ref_button=button(side,'对照集管理',lambda:manage(self))
+        self.ref_button.pack(side='bottom',fill='x',pady=3)
+        self.ref_status=label(side,'新方案 · 不排除对照集',color=MUTED,size=9)
+        self.ref_status.config(wraplength=195)
+        self.ref_status.pack(side='bottom',fill='x')
         self.total=label(side,'已选 0 张',True,ACCENT,13)
         self.total.config(anchor='w',width=1)
         self.total.pack(fill='x',pady=(6,3))
@@ -456,6 +463,7 @@ class Picker:
             self.frozen.pack(fill='x')
             d=data['split_counts']
             line=f"训练 {d['train']}    验证 {d['val']}    测试 {d['test']}"
+            if data.get('excluded_reference'):line+='  ·  排除 '+data['excluded_reference']['name'][:10]
             self.summary.config(text=line)
             if stale:
                 self.lab.ready.config(text='标注已变化，请在「训练数据管理」重新划分。',fg=RED)
@@ -633,19 +641,29 @@ class Picker:
         for box in (self.batch,self.category,self.state):box.current(0)
         self.filter()
 
+    def set_reference(self,folder):
+        self.reference=folder
+        self.ref_status.config(text='新方案排除 · '+read(folder/'计划.json')['name'] if folder else '新方案 · 不排除对照集')
+        self.revision+=1
+
+    def selection_sources(self):
+        lab=self.lab
+        sources=[]
+        for b,(_,path) in enumerate(lab.batches):
+            ids=[self.rows[k][1] for k in sorted(self.selected) if self.rows[k][0]==b]
+            if not ids:continue
+            if sha(path)!=self.source_hash[b]:
+                self.sync()
+                raise ValueError('标注有变化，已刷新选图，请确认后重新保存')
+            sources.append(dict(path=str(path),sha256=self.source_hash[b],count=len(ids),indices=ids))
+        return sources
+
     def prepare(self):
         lab=self.lab
         if self.saved or not lab.available() or not self.selected:return
         try:
             parts=ratios([p.get() for p in self.portions])
-            sources=[]
-            for b,(_,path) in enumerate(lab.batches):
-                ids=[self.rows[k][1] for k in sorted(self.selected) if self.rows[k][0]==b]
-                if not ids:continue
-                if sha(path)!=self.source_hash[b]:
-                    self.sync()
-                    return lab.notice('标注有变化，已刷新选图，请确认后重新保存')
-                sources.append(dict(path=str(path),sha256=self.source_hash[b],count=len(ids),indices=ids))
+            sources=self.selection_sources()
             if len(self.selected)<4 or len({self.rows[i][3] for i in self.selected})<2:
                 raise ValueError('至少选择 2 个类别、4 组不同的已确认图片')
             from datetime import datetime
@@ -654,7 +672,7 @@ class Picker:
             if len(name)>36:raise ValueError('方案名请控制在 36 个字符以内')
             folder=lab.home/'private/training-plans'/uid
             request=lab.private/'selections'/(uid+'.json')
-            write(request,dict(name=name,ratios=parts,sources=sources))
+            write(request,dict(name=name,ratios=parts,sources=sources,exclude_reference=str(self.reference) if self.reference else None))
         except (OSError,ValueError) as exc:return lab.notice(str(exc))
         target=self.after_save
         revision=self.revision
@@ -667,7 +685,7 @@ class Picker:
             self.plan.set(key)
             self.open_choice()
             data=read(folder/'计划.json')
-            labels={'unreadable':'读取失败','unconfirmed':'未确认','blurred':'模糊','duplicate':'重复','benchmark_overlap':'团队对照重合'}
+            labels={'unreadable':'读取失败','unconfirmed':'未确认','blurred':'模糊','duplicate':'重复','benchmark_overlap':'对照集重合'}
             reasons='、'.join(f'{labels.get(k,k)} {v}' for k,v in data['excluded_counts'].items() if v)
             lab.notice('已保存 · '+name+('    排除 '+reasons if reasons else ''))
             self.after_save='开始训练'
