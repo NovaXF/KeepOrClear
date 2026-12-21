@@ -1,26 +1,124 @@
 [
   {
+    "id": "T01",
+    "title": "十分类基线与 OCR",
+    "date": "20261203",
+    "train": 1396,
+    "result": "75/96",
+    "summary": "训练融合 75/96，保留 OCR 基线",
+    "weights": [
+      "e5c15b39ffd3612c8e0003700585071e1a3b1bbc50e01a3009ecf85277ba3701",
+      "1b290f2c221c06e385c083c70d7d3c1a4868594ddd70acd13d0547d99a6651c3"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T02",
+    "title": "纠正难例后重训",
+    "date": "20261203",
+    "train": 1394,
+    "result": "29/45",
+    "summary": "修订后 29/45，保留上轮融合",
+    "weights": [
+      "873f458bb118a37f00a97cf47f6f0b5d93a27b0b5127a1a500cbabf1eea5c85e",
+      "abc9480db9a5a6dca2b47c2af26163d7c987c9fd1c3d69f68808c060a824fbf7"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T03",
+    "title": "复核样本训练纠错头",
+    "date": "20261203",
+    "train": 224,
+    "result": "47/57",
+    "summary": "44/57 → 47/57，改善 3 张",
+    "weights": [
+      "06d4d7ab560a584b54015c6c9a74a3d70a792a2de80ff5e9eda23a36f34e6f01"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T04",
+    "title": "十二分类双视图",
+    "date": "20261214",
+    "train": 2286,
+    "result": "310/360",
+    "summary": "310/360，建立新基线",
+    "weights": [
+      "1acf71849e4c5b5994f72730c7019e4bd0fd087d4836b4a6ee0545ca0756eaf1"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T05",
+    "title": "四视图融合",
+    "date": "20261214",
+    "train": 2286,
+    "result": "319/360",
+    "summary": "310/360 → 319/360，采用",
+    "weights": [
+      "5ce98f31fc89278dd44348975510420c6b51b53c2e7e9b752b6767a5edf7567a"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T06",
+    "title": "难例审计与分类头重训",
+    "date": "20261214",
+    "train": 2286,
+    "result": "317/360",
+    "summary": "319/360 → 317/360，未采用",
+    "weights": [
+      "7b5fb6834bb5838c9cf5f0f41fb8e1eb96e8d9964b32e2b76479650f94284687"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T07",
+    "title": "OCR 图文纠错",
+    "date": "20261214",
+    "train": 2286,
+    "result": "321/360",
+    "summary": "319/360 → 321/360，未通过验证",
+    "weights": [
+      "07b063b697e147ee4830a75ebc1a17b45d6c7732198e34de1caeb952b32a2312"
+    ],
+    "author": "NovaXi"
+  },
+  {
+    "id": "T08",
+    "title": "多编码器与局部视觉融合",
+    "date": "20261214",
+    "train": 2286,
+    "result": "319/360",
+    "summary": "319/360 → 319/360，未采用",
+    "weights": [
+      "4ae84416e14b7256b448a12e32f2773068ee0bf7adca1560091e2894035fd6de"
+    ],
+    "author": "NovaXi"
+  },
+  {
     "id": "T09",
-    "date": "20261216",
     "title": "十三分类与人工样本加权",
+    "date": "20261216",
+    "train": 2101,
+    "result": "68/86",
+    "summary": "人工测试 66/86 → 68/86，增加 2.33 个百分点。AI 测试匹配数持平。仅保留候选，未启用。",
     "weights": [
       "7053aea2fb70d90d91d2ca7c8c876b78bdbc8d3cb8259ae9c53ac08173dc8bed"
     ],
-    "author": "NovaXi",
-    "result": "68/86",
-    "train": 2101,
-    "summary": "十三分类与人工样本加权"
+    "author": "NovaXi"
   },
   {
     "id": "T10",
-    "date": "20261216",
     "title": "文字与多视图融合",
+    "date": "20261216",
+    "train": 2101,
+    "result": "66/86",
+    "summary": "相对 T09，人工回归 68/86 → 66/86，宏 F1 提高 0.0334。AI 参考匹配 348/398 → 359/398。人工正确数下降，保留为实验候选，客户端继续用 T05 和智能模式 T04。",
     "weights": [
       "20bc1364a8b45a7dfaa233017cb4ff51c9bfd67e0a0ac7870a7785be6d665fb2"
     ],
-    "author": "NovaXi",
-    "result": "66/86",
-    "train": 2101,
-    "summary": "文字与多视图融合"
+    "author": "NovaXi"
   }
 ]
