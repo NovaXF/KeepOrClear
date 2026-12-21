@@ -126,6 +126,8 @@ def build(app):
     from ui_controls import install
     app.control_images=install(style,root)
     style_desktop(style)
+    from ui_dropdown import install as install_dropdowns
+    install_dropdowns(root)
     app.thumb_cache=OrderedDict();app.nav_buttons={};app.card_widgets={}
     review = annotation or (not client and 'ai-pilot' in str(app.initial_manifest or ''))
     app.mode=tk.StringVar(value='复核标注' if review else '整理相册')
@@ -772,6 +774,8 @@ def inspector(app,row):
         caption+=f'\n{app.row_sources[app.active].parent.name}'
         if row.get('annotated_at'):
             caption+='\n最后操作  '+row['annotated_at'][:19]
+    if app.workspace=='annotation' and row.get('source_member'):
+        caption+='\n来源成员  '+row['source_member'][:60]
     app.inspector_caption.config(text=caption)
     reviewed=row.get('label_review')=='confirmed'
     ai=row.get('label_source','').startswith('ai')
@@ -792,6 +796,13 @@ def inspector(app,row):
     note=row.get('label_note','').replace('手写与文档',category_title('学习与笔记'))
     for key,title in CATEGORY_TITLES.items():
         note=note.replace(key,category_title(key))
+    if row.get('origin_records'):
+        import json
+        try:
+            origins=json.loads(row['origin_records'])
+            prior=list(dict.fromkeys(x['member']+' · '+category_title(x['label']) for x in origins))
+            note=('原标注  '+' / '.join(prior)+'\n'+note).strip()
+        except (ValueError,TypeError,KeyError):pass
     app.reason_label.config(text=note or '')
     for value,b in app.status_buttons.items():b.configure(style='Primary.TButton' if row['status']==value else 'TButton')
     details=f"文件：{Path(row['path']).name}\n来源：{row.get('label_source') or '未记录'}\n{row['error']}"

@@ -47,11 +47,14 @@ def validate(r,training):
     return r
 def review(s,r):
     m=re.fullmatch(r'```json\s*([\s\S]*?)\s*```',s.strip())
-    if not m:raise ValueError('请只保留一个 json 围栏代码块')
-    a=json.loads(m[1])
+    body=m[1] if m else s.strip()
+    if not body.startswith('{'):
+        raise ValueError('请只保留一个 json 围栏代码块或一个 JSON 对象')
+    a=json.loads(body)
+    if not isinstance(a,dict) or set(a)!={'schema','candidate_sha256','date','changes','evidence','risks','actions'}:
+        raise ValueError('复盘必须使用模板规定的七个字段')
     if a['schema']!='koc.review.v1' or a['date']!=r['date'] or a['candidate_sha256']!=r['candidate_sha256']:
         raise ValueError('权重、时间或复盘版本不匹配')
-    check(len(a)==7)
     for f in ('changes','evidence','risks','actions'):
         check(isinstance(a[f],list) and 1<=len(a[f])<=4 and all(isinstance(v,str) and v.strip() and len(v)<=180 for v in a[f]))
     return a

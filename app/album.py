@@ -166,7 +166,7 @@ def tag_comparison(row, category=None, tags=None):
 
 BASE_FIELDS = ['id', 'path', 'bytes', 'sha256', 'width', 'height', 'error', 'label', 'tags', 'disputed', 'group', 'split', 'status', 'prediction', 'score']
 PHOTO_FIELDS = ['taken_at','modified_at','date_source','source_album']
-FIELDS = BASE_FIELDS + ['label_source','label_review','label_note','tag_prediction','prediction_model'] + PHOTO_FIELDS + ['annotated_at','clip_sequence','checkin_group']
+FIELDS = BASE_FIELDS + ['label_source','label_review','label_note','tag_prediction','prediction_model'] + PHOTO_FIELDS + ['annotated_at','clip_sequence','checkin_group','source_member','origin_records']
 
 
 def model_version(name, weights):

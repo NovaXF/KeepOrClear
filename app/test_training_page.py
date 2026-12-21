@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lab_engine import read, sha
+from lab_engine import read, sha, write
 from model_center import ModelCenter
 from ui_controls import install
 
@@ -54,6 +54,11 @@ class TrainingPageTests(unittest.TestCase):
         self.assertTrue(lab.team_train_button.winfo_ismapped())
         self.assertEqual(lab.training_memo.get(), 'test model')
         lab.team_plan = self.home/'plan'
+        lab.team_plan.mkdir()
+        snapshot = lab.team_plan/'本轮数据划分.csv'
+        snapshot.write_text('test',encoding='utf8')
+        write(lab.team_plan/'计划.json',dict(snapshot_sha256=sha(snapshot),sources_local=[]))
+        lab.data_selection.selected = dict.fromkeys(('train','val','test'),lab.team_plan)
         with patch.object(lab,'launch') as launch:
             lab.start_lab('train')
             job = read(launch.call_args.args[0][1])

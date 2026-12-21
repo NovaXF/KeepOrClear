@@ -7,6 +7,12 @@ HOME=Path(__file__).resolve().parent
 NAMES=list(ANNOTATION_TAGS)
 PIPE='koc-siglip224-linear-v1'
 FLEX='koc-siglip-views-linear-v2'
+def split_versions(rows):
+    parts={part:[] for part in ('train','val','test')}
+    for r in rows:
+        parts[r['split']].append((r['sha256'],annotation_category(r['label'])))
+    return {k:hashlib.sha256(json.dumps(sorted(v)).encode()).hexdigest() for k,v in parts.items()}
+
 def sha(p):
     with Path(p).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 def read(p):
@@ -64,6 +70,45 @@ def metrics(pred,y):
     f1=2*cm.diag()/(support+cm.sum(0)).clamp_min(1)
     return dict(n=len(y),correct=int(cm.diag().sum()),accuracy=float(cm.diag().sum())/len(y),
                 macro_f1=float(f1[support>0].mean()),matrix=cm.tolist())
+def training_hardware():
+    """Report the local worker's devices without storing identifiers in results."""
+    import platform, subprocess
+    cpu = ''
+    try:
+        if sys.platform == 'win32':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                    r'HARDWARE\DESCRIPTION\System\CentralProcessor\0') as key:
+                cpu = winreg.QueryValueEx(key,'ProcessorNameString')[0]
+        elif sys.platform.startswith('linux'):
+            for line in Path('/proc/cpuinfo').read_text().splitlines():
+                if line.startswith('model name'):
+                    cpu = line.partition(':')[2]
+                    break
+    except (OSError,ValueError):
+        pass
+    cpu = ' '.join((cpu or platform.processor() or platform.machine()).split())
+    info = dict(cpu=cpu or '型号未知',gpu=None,index=None)
+    if not torch.cuda.is_available():
+        return info
+    info['gpu']='CUDA 显卡'
+    try:
+        props=torch.cuda.get_device_properties(torch.cuda.current_device())
+        info['gpu']=props.name
+        # CUDA_VISIBLE_DEVICES can reorder cards. Match locally, emit only the index.
+        uid=str(getattr(props,'uuid','')).removeprefix('GPU-').lower()
+        cards=subprocess.check_output(['nvidia-smi','--query-gpu=index,uuid','--format=csv,noheader'],
+                timeout=2,stderr=subprocess.DEVNULL,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        pairs=[line.split(',') for line in cards.decode().splitlines()]
+        for idx,card in pairs:
+            if (uid and uid==card.strip().removeprefix('GPU-').lower()) or len(pairs)==1:
+                info['index']=int(idx)
+                break
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        pass
+    return info
+
+
 def progress(stage,**fields):
     print('@progress '+json.dumps(dict(stage=stage,**fields),allow_nan=False),flush=True)
 
@@ -85,6 +130,9 @@ def run(job):
         save_manifest(out,rows)
         return
     folder=Path(job['plan'])
+    if job['mode']=='train' and job.get('selection'):
+        from lab_dataset import prepare
+        prepare(Path(job['selection']),folder)
     plan=read(folder/'计划.json')
     snap=folder/'本轮数据划分.csv'
     if sha(snap)!=plan['snapshot_sha256']:raise ValueError('划分快照变化，请重新划分')
@@ -94,7 +142,8 @@ def run(job):
     rows=[r for r in read_manifest(snap) if training or r['split']=='test']
     test=[i for i,r in enumerate(rows) if r['split']=='test']
     if not test:raise ValueError('没有测试样本')
-    version=hashlib.sha256(json.dumps(sorted((rows[i]['sha256'],annotation_category(rows[i]['label'])) for i in test)).encode()).hexdigest()
+    versions=split_versions(rows)
+    version=versions['test']
     tr=[i for i,r in enumerate(rows) if r['split']=='train']
     blocks=job.get('blocks',['full'])
     if weights:
@@ -117,7 +166,7 @@ def run(job):
             view='多视图' if set(keys)-{'full','ocr'} else '整图'
             if 'ocr' in keys:view+='+OCR'
             method=view+' · '+out.name[4:8]+'-'+out.name[9:15]
-        progress(0,ocr=bool(recipe and 'ocr' in recipe['blocks']),name=method,total=len(rows))
+        progress(0,ocr=bool(recipe and 'ocr' in recipe['blocks']),name=method,total=len(rows),hardware=training_hardware())
     xs=batch.matrices(rows,recipes,tr)
     x=xs[0]
     y=torch.tensor([NAMES.index(annotation_category(r['label'])) for r in rows])
@@ -181,7 +230,7 @@ def run(job):
             record['memo']=dict(author=job['author'],created_at=job['memo_time'],text=job['memo'])
         torch.save(dict(pipeline=pipeline,labels=NAMES,state=state,recipe=recipe),out/name)
         record.update(candidate_sha256=sha(out/name),curve=history,best_step=chosen,
-                      config=dict(blocks=recipe['blocks'] if recipe else ['full'],dimensions=x.shape[1],
+                      config=dict(split_versions=versions,blocks=recipe['blocks'] if recipe else ['full'],dimensions=x.shape[1],
                                   human_weight=human,ai_weight=.65 if human else 1.,ai_downweighted=int((sample_weights<1).sum()),
                                   method=method,reason=job.get('reason',''),split_counts=plan['split_counts'],
                                   excluded_counts=plan['excluded_counts'],learning_rate=job['lr'],steps=job['steps'],

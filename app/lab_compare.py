@@ -5,6 +5,8 @@ from tkinter import ttk
 from lab_store import review
 from ui_polish import (BG,WHITE,ALT,INK,MUTED as GRAY,LINE,TINT,ACCENT,RED,GREEN,Hint,help_icon)
 
+OVERVIEW='全部原评测 · 按测试集分组'
+
 CHARTS=[
     ('综合对比','同组内比较准确率和宏 F1。宏 F1 对有真实样本的类别等权平均。只有逐图对照可核实时才显示改对与改错。'),
     ('各类命中率','格内为命中数 / 该类样本数，颜色越深命中率越高。横线表示无样本。'),
@@ -54,7 +56,7 @@ class Compare:
             widget.pack(side='left',padx=(0,14),expand=True,fill='x')
             widget.bind('<MouseWheel>',lambda e:'break')
             return widget
-        self.scope=pick('数据',20,'只比较使用同一测试集的记录。人工结果、AI 参考和同批复测分开显示。')
+        self.scope=pick('评测数据',24,'默认按测试集分组展示原评测。选择单组可调整基准，也可切换到 AI 参考或同批复测。')
         self.baseline=pick('基准',13,'相对变化按当前基准计算。切换基准不会修改已保存的记录或复盘。')
         self.scope.bind('<<ComboboxSelected>>',lambda e:self.update_base())
         self.baseline.bind('<<ComboboxSelected>>',lambda e:self.set_base())
@@ -194,8 +196,14 @@ class Compare:
         if self.baseline.current()>=0:self.base_key=ids[self.baseline.current()]
         self.redraw_compare()
     def group_keys(self):
+        if self.scope.get()==OVERVIEW:return list(self.checked)
         return list(self.sources.get(self.scope.get(),{}))
     def update_base(self):
+        if self.scope.get()==OVERVIEW:
+            self.baseline['values']=()
+            self.baseline.set('各组独立，选单组可调整')
+            self.redraw_compare(False)
+            return
         keys=self.group_keys()
         self.baseline['values']=[self.labels[k] for k in keys]
         if keys:
@@ -207,7 +215,11 @@ class Compare:
         current=self.scope.get()
         self.sources={}
         chosen={k:r for k,r in self.records.items() if k in (self.checked or ())}
-        self.labels={k:(k if k in self.examples else r['author'][:10]+' · '+k[:6]) for k,r in self.records.items()}
+        self.labels={k:(k if k in self.examples else r['config']['method'][:16]) for k,r in self.records.items()}
+        names=list(self.labels.values())
+        for k,name in self.labels.items():
+            if names.count(name)>1 and k not in self.examples:
+                self.labels[k]=name[:7]+' · '+k[:6]
         def add(scope,k,r,group):
             self.sources.setdefault(scope,{})[k]=dict(r | group,id=self.labels[k])
         for source,title in [('main','人工'),('ai','AI 参考')]:
@@ -225,8 +237,11 @@ class Compare:
                 if training['candidate_sha256']!=r['candidate_sha256']:continue
                 scope='复测 '+r['author']+' · '+r['test_version'][:10]+' / '+r.get('batch_id',r['date'])
                 add(scope,k,training,r)
-        self.scope['values']=list(self.sources)
-        self.scope.set(current if current in self.sources else next(iter(self.sources),''))
+        self.originals=[name for name in self.sources if name.startswith('人工 ')]
+        options=list(self.sources)
+        if len(self.originals)>1:options.insert(0,OVERVIEW)
+        self.scope['values']=options
+        self.scope.set(current if current in options else next(iter(options),''))
         self.update_base()
 
     def focus_source(self,k):
@@ -260,11 +275,13 @@ class Compare:
     def mark(self,k):
         if k in self.records:
             self.checked.symmetric_difference_update([k])
+            if k in self.checked and k not in self.group_keys():self.scope.set('')
             self.paint_ticks()
             if k in self.checked and k not in self.group_keys():
                 self.focus_source(k)
         return 'break'
     def mark_all(self,on):
+        self.scope.set('')
         self.checked=set(self.records) if on else set()
         self.paint_ticks()
     def paint_ticks(self):
@@ -273,6 +290,23 @@ class Compare:
         self.counter.config(text=f'已选 {len(self.checked)} / {len(self.records)} 项')
         self.batch_eval_btn.config(state='normal' if self.checked else 'disabled')
         self.update_charts()
+    def split_caption(self,keys):
+        if len(keys)<2:return ''
+        versions=[]
+        for k in keys:
+            cfg=self.records[k].get('config',{})
+            v=getattr(self,'split_info',{}).get(k,(None,cfg.get('split_versions')))[1]
+            if not isinstance(v,dict) or v.get('test')!=self.records[k]['test_version']:
+                v={}
+            versions.append(v)
+        from lab_store import key
+        for part,changed,missing in [('val','验证条件不同','验证集无法核实'),
+                                     ('train','训练数据变化','训练集无法核实')]:
+            known=[v[part] for v in versions if key(v.get(part))]
+            if len(set(known))>1:return changed
+            if len(known)!=len(keys):return missing
+        return '数据划分一致'
+
     def redraw_compare(self,reset=True):
         if not hasattr(self,'graph'):return
         c=self.graph
@@ -283,6 +317,7 @@ class Compare:
         modes=self.modes()
         self.chart_y={}
         chosen={k:r for k,r in self.records.items() if k in (self.checked or ())}
+        overview=self.scope.get()==OVERVIEW
         group=self.sources.get(self.scope.get(),{})
         self.scope.configure(state='readonly' if self.sources and set(modes)-{4,7} else 'disabled')
         self.baseline.configure(state='readonly' if len(group)>1 and set(modes)&{0,1,2} else 'disabled')
@@ -301,16 +336,39 @@ class Compare:
             c.tag_bind(tag,'<Enter>',lambda e,s=tip:self.plot_hint.defer(e.x_root+10,e.y_root+17,s))
             c.tag_bind(tag,'<Leave>',self.plot_hint.hide)
             c.tag_bind(tag,'<Button-1>',lambda e,s=tip:self.show_plot_help(e,s))
-            if m not in (4,7) and len(group)!=len(chosen):
-                c.create_text(x+22,y+21,anchor='w',fill=GRAY,text=f'同组 {len(group)} / {len(chosen)} 项')
-            previous=set(c.find_all())
-            self.draw_one(m)
-            block=f'body{m}'
-            for item in c.find_all():
-                if item not in previous:c.addtag_withtag(block,item)
-            c.move(block,0,y+39)
-            bounds=c.bbox(block)
-            y=(bounds[3] if bounds else y+50)+18
+            grouped=overview and m not in (4,7)
+            scopes=[self.scope.get()]
+            if grouped:
+                scopes=self.originals
+                if m==2:scopes=[s for s in scopes if len(self.sources[s])>=2]
+                if m==3:
+                    focus=next(iter(self.library.selection()),None)
+                    scopes=[next((s for s in scopes if focus in self.sources[s]),scopes[0])]
+                if m==0 or (m==2 and 0 not in modes):
+                    c.create_text(x+22,y+21,anchor='w',fill=GRAY,text='测试集不同，跨组需统一复测。请点「复测勾选项」。')
+            elif m not in (4,7) and len(group)!=len(chosen):
+                c.create_text(x+22,y+21,anchor='w',fill=GRAY,text=f'当前组 {len(group)} / {len(chosen)} 项 · 切换评测数据查看其他组')
+            y+=39
+            if not scopes:
+                c.create_text(14,y+12,anchor='w',fill=GRAY,text='各组都只有一个模型，请用同一测试集复测勾选项。')
+                y+=40
+            for i,scope in enumerate(scopes):
+                if grouped:
+                    c.create_text(14,y+9,anchor='w',fill=ACCENT,text=f'{scope}   ·   {len(self.sources[scope])} 项')
+                    y+=23
+                if m==next((n for n in modes if n not in (4,7)),None) and scope in self.sources:
+                    caption=self.split_caption(list(self.sources[scope]))
+                    if caption:
+                        color={'数据划分一致':GREEN,'训练数据变化':ACCENT,'验证条件不同':'#98560A'}.get(caption,GRAY)
+                        c.create_text(14,y+9,anchor='w',fill=color,text='组内比较 · '+caption)
+                        y+=23
+                previous=len(c.find_all())
+                self.draw_one(m,scope)
+                block=f'body{m}_{i}'
+                for item in c.find_all()[previous:]:c.addtag_withtag(block,item)
+                c.move(block,0,y)
+                bounds=c.bbox(block)
+                y=(bounds[3] if bounds else y+11)+18
         bounds=c.bbox('all') or (0,0,1,1)
         self.total_height=max(y,bounds[3]+8)
         c.configure(scrollregion=(0,0,bounds[2]+12,self.total_height))
@@ -323,7 +381,7 @@ class Compare:
         self.plot_hint.body=tip
         self.plot_hint.show(event.x_root+10,event.y_root+17)
 
-    def draw_one(self,mode):
+    def draw_one(self,mode,scope):
         c=self.graph
         w=max(715,c.winfo_width()-28)
         def label(x,y,s,color=INK,bold=False,anchor='w',**kw):
@@ -331,7 +389,7 @@ class Compare:
         def rect(x,y,width,height,color):
             c.create_rectangle(x,y,x+width,y+height,fill=color,outline='')
         def end():pass
-        data=self.sources.get(self.scope.get(),{})
+        data=self.sources.get(scope,{})
         keys=list(data)
         chosen={k:r for k,r in self.records.items() if k in (self.checked or ())}
 
@@ -352,7 +410,7 @@ class Compare:
         others=[k for k in keys if k!=ref]
         ordering=[ref,*others]
         y=18
-        is_ai=self.scope.get().startswith('AI')
+        is_ai=scope.startswith('AI')
         if mode==0:
             x1=int(w*.26);x2=int(w*.59);x3=int(w*.84)
             label(14,y,'模型',GRAY,True)
@@ -368,12 +426,12 @@ class Compare:
                     rect(left,y-5,length,10,'#DFE5F0');rect(left,y-5,length*value,10,color)
                     label(right+7,y,desc,color,True)
                 d=s['accuracy']-b['accuracy']
-                label(x3,y,'基准' if k==ref else f'{100*d:+.2f} 个百分点',RED if d<0 else GREEN if d else GRAY)
+                label(x3,y,'—' if len(keys)==1 else '基准' if k==ref else f'{100*d:+.2f} 个百分点',RED if d<0 else GREEN if d else GRAY)
                 y+=30
             if len(keys)==1:
                 original=base.get('baseline')
                 if original:
-                    title=base.get('comparison','原始权重') if not self.scope.get().startswith('复测') else base['baseline_sha256'][:10]
+                    title=base.get('comparison','原始权重') if not scope.startswith('复测') else base['baseline_sha256'][:10]
                     label(14,y+3,f"原始对照 {title}   ·   命中 {original['correct']} → {base['candidate']['correct']} / {original['n']}    宏 F1 {original['macro_f1']:.4f} → {base['candidate']['macro_f1']:.4f}",GRAY)
 
             elif len(keys)==2:
@@ -405,7 +463,7 @@ class Compare:
                     label(x+cell/2,y,f'{hit}/{n}' if n else '—',WHITE if ratio>=.5 else INK,False,'center')
                 y+=34
             return end()
-        if not others:label(14,y,'需要同组的两条记录',GRAY)
+        if not others:label(14,y,'请选择同一测试集的两条记录，或点击「复测勾选项」。',GRAY)
         for k in others:
             r=data[k]
             label(14,y,f"{r['id']} 相对 {base['id']}   ·   各类命中数量变化",INK,True)

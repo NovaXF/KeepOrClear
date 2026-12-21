@@ -142,3 +142,5 @@ def apply_palette(root, p):
 
     from album_chrome import rounded
     rounded(root,style,p)
+    from ui_dropdown import install as install_dropdowns
+    install_dropdowns(root,p)

@@ -4,8 +4,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 from PIL import ImageTk
-from album import read_manifest,display_category
-from lab_dataset import status,ratios
+from album import read_manifest,display_category,split_tags,COMMON_TAGS,ANNOTATION_TAGS
+from lab_dataset import status
 from lab_engine import NAMES,read,sha,write
 from ui_media import ThumbnailLoader
 from ui_layout import button
@@ -49,19 +49,53 @@ def btn(p,title,cmd,primary=False,side='left'):
     b.pack(side=side,padx=3)
     return b
 
+def export_zip(target,rows,sources):
+    import csv,hashlib,io,os,tempfile,zipfile
+    target=Path(target)
+    if target.exists():raise ValueError('文件已存在，请使用新文件名。')
+    def verify():
+        if any(sha(path)!=digest for path,digest in sources):
+            raise ValueError('标注已变化，请刷新后重新检查勾选。')
+    verify()
+    table=io.StringIO(newline='')
+    writer=csv.writer(table)
+    writer.writerow(['path','label','sha256'])
+    with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
+        partial=Path(tmp.name)
+    try:
+        with zipfile.ZipFile(partial,'w') as archive:
+            for i,row in enumerate(rows,1):
+                source=Path(row['path'])
+                name=f'images/{i:06d}{source.suffix.lower()}'
+                digest=hashlib.sha256()
+                with source.open('rb') as src,archive.open(name,'w') as out:
+                    for chunk in iter(lambda:src.read(1024*1024),b''):
+                        digest.update(chunk)
+                        out.write(chunk)
+                if digest.hexdigest()!=row['sha256']:
+                    raise ValueError('原图已变化，请重新检查标注。')
+                writer.writerow([name,row['label'],row['sha256']])
+            archive.writestr('labels.csv',table.getvalue().encode('utf-8-sig'))
+        verify()
+        if target.exists():raise ValueError('文件已存在，请使用新文件名。')
+        os.rename(partial,target)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 class Picker:
     def __init__(self,lab,p):
         self.lab=lab
         self.page=p
         self.loader=None
         self.source_hash=None
-        self.restore_pending=True
         self.after_save='开始训练'
-        self.last_plan=lab.private/'last-training-plan.json'
         self.source_rows=[]
         self.draft=set()
         self.saved=None
         self.rows=[]
+        self.exporting=False
+        self.targets=set()
         self.selected=set()
         self.filtered=[]
         self.cards={}
@@ -70,52 +104,86 @@ class Picker:
         self.history=[(DRAFT,frozenset())]
         self.position=0
         self.timer=None
-        self.plan_paths={}
         top=strip(p)
         label(top,'训练数据管理',True,size=15).pack(side='left')
-        help_icon(top,'预设从全部批次的已确认图片中按类去重抽取，数量不足时全选。上限为划分前总数。切换预设可撤销，默认不使用对照集，可在对照集管理中设置排除范围。').pack(side='left',padx=5)
+        from lab_reference import ROLES,compose,save_set,library,catalog
         btn(top,'返回标注',lab.back,side='right')
-        self.plan=ttk.Combobox(top,state='readonly',width=30,values=[DRAFT])
-        self.plan.current(0)
-        self.plan.pack(side='right',padx=6)
+        btn(top,'数据集库',lambda:library(self),side='right')
+        tk.Frame(p,bg=LINE,height=1).pack(fill='x',pady=(4,6))
+        self.selector=strip(p)
+        self.selector_title=label(self.selector,'选图预设',True)
+        self.selector_title.pack(side='left',padx=(0,10))
+        self.plan=ttk.Combobox(self.selector,state='readonly',width=29,values=[DRAFT])
+        self.plan.config(values=[*PRESETS,'清空选图',DRAFT])
+        self.plan.set(DRAFT)
+        self.plan.pack(side='left')
         self.plan.bind('<<ComboboxSelected>>',self.choose)
         self.plan.bind('<MouseWheel>',lambda e:'break')
-        label(top,'预设与已保存方案',color=MUTED).pack(side='right')
+        self.export_btn=btn(self.selector,'导出已选原图 + CSV',self.export_selected,side='right')
+        self.export_btn.config(state='disabled')
+        self.hint=label(self.selector,'勾选图片后，在下方选择创建方式。',color=MUTED)
+        self.hint.pack(side='left',padx=12,fill='x',expand=True)
+        self.hint.config(anchor='w')
         self.actions=strip(p,'bottom')
         self.editor=tk.Frame(self.actions,bg=WHITE)
         self.editor.pack(fill='x')
-        label(self.editor,'方案名').pack(side='left')
-        self.name=ttk.Entry(self.editor,width=15)
-        self.name.pack(side='left',padx=(5,12))
-        self.portions=[]
-        for title,n in zip(('训练','验证','测试'),(60,20,20)):
-            label(self.editor,title).pack(side='left')
-            field=ttk.Entry(self.editor,width=4,justify='center')
-            field.insert(0,str(n))
+        label(self.editor,'创建方式',True).pack(side='left')
+        self.purpose=ttk.Combobox(self.editor,state='readonly',width=11,values=[*ROLES.values(),'按比例创建'])
+        self.purpose.current(0)
+        self.purpose.bind('<MouseWheel>',lambda e:'break')
+        self.purpose.pack(side='left',padx=(6,14))
+        name_label=label(self.editor,'数据集名称')
+        self.name=ttk.Entry(self.editor,width=21)
+        ratios_bar=tk.Frame(self.editor,bg=WHITE)
+        self.ratio_fields=[]
+        for title,value in zip(('训练','验证','测试'),(60,20,20)):
+            label(ratios_bar,title).pack(side='left')
+            field=ttk.Entry(ratios_bar,width=4,justify='center')
+            field.insert(0,str(value))
             field.pack(side='left',padx=4)
-            label(self.editor,'%',color=MUTED).pack(side='left',padx=(0,6))
-            self.portions.append(field)
-        help_icon(self.editor,'三项合计 100%。按类别和相似图片组尽量接近目标比例。交叉复测使用本方案的测试集。').pack(side='left')
-        self.save=btn(self.editor,'保存并划分',self.prepare,True,'right')
-        self.frozen=tk.Frame(self.actions,bg=WHITE)
-        self.summary=label(self.frozen,'',True,GREEN)
-        self.summary.pack(side='left')
-        self.next=btn(self.frozen,'前往训练',lambda:lab.show('开始训练'),True,'right')
-        btn(self.frozen,'交叉复测',lambda:lab.show('交叉复测'),side='right')
-        btn(self.frozen,'复测勾选项',lab.checked_test,side='right')
-        btn(self.frozen,'逐图划分',lab.open_plan,side='right')
-        btn(self.frozen,'重新选图',self.new,side='right')
+            label(ratios_bar,'%',color=MUTED).pack(side='left',padx=(0,8))
+            self.ratio_fields.append(field)
+        extras=tk.Frame(self.actions,bg=WHITE)
+        label(extras,'批次名称').pack(side='left')
+        self.batch_name=ttk.Entry(extras,width=15)
+        self.batch_name.pack(side='left',padx=(6,12))
+        self.exclude=ttk.Combobox(extras,state='readonly',width=16,
+            postcommand=lambda:self.exclude.configure(values=['不额外排除',*catalog(lab.private)]))
+        self.exclude.set('不额外排除')
+        self.exclude.bind('<MouseWheel>',lambda e:'break')
+        self.exclude.pack(side='left')
+        def layout(event=None):
+            if self.purpose.current()!=len(ROLES):return
+            required=sum(w.winfo_reqwidth() for w in self.editor.pack_slaves() if w!=extras)+extras.winfo_reqwidth()+70
+            narrow=self.editor.winfo_width()<required
+            target=self.actions if narrow else self.editor
+            if extras.winfo_manager() and str(extras.pack_info().get('in'))==str(target):return
+            extras.pack_forget()
+            extras.pack(in_=target,side='top' if narrow else 'left',anchor='w',pady=(5,0) if narrow else 0)
+        self.editor.bind('<Configure>',layout)
+        def submit():
+            if self.purpose.current()==len(ROLES):compose(self)
+            else:save_set(self)
+        self.save=btn(self.editor,'保存训练集',submit,True,'right')
+        def update_creation(event=None):
+            batch=self.purpose.current()==len(ROLES)
+            for item in (name_label,self.name,ratios_bar,extras):item.pack_forget()
+            if batch:
+                ratios_bar.pack(side='left')
+                self.editor.after_idle(layout)
+            else:
+                name_label.pack(side='left')
+                self.name.pack(side='left',padx=(6,12))
+            self.hint.config(text='比例合计 100%，填 0% 跳过该项。批次名称留空时自动命名。' if batch else '勾选图片后，在下方选择创建方式。')
+            self.save.config(text='按比例创建' if batch else '保存'+self.purpose.get())
+            if self.purpose.get()!='测试集':self.after_save='开始训练'
+        self.purpose.bind('<<ComboboxSelected>>',update_creation)
+        update_creation()
+        help_icon(self.editor,'保存数据集只记录当前所选图片和用途。按比例创建只生成比例大于 0% 的数据集。同组和近似图会一起划分，实际张数可能略有偏差。请到「模型训练」选择使用。').pack(side='right',padx=6)
         tk.Frame(p,bg=LINE,height=1).pack(side='bottom',fill='x',pady=5)
         side=tk.Frame(p,bg=WHITE,width=204)
         side.pack(side='right',fill='y',padx=(12,0))
         side.pack_propagate(False)
-        from lab_reference import manage
-        self.reference=None
-        self.ref_button=button(side,'对照集管理',lambda:manage(self))
-        self.ref_button.pack(side='bottom',fill='x',pady=3)
-        self.ref_status=label(side,'新方案 · 不排除对照集',color=MUTED,size=9)
-        self.ref_status.config(wraplength=195)
-        self.ref_status.pack(side='bottom',fill='x')
         self.total=label(side,'已选 0 张',True,ACCENT,13)
         self.total.config(anchor='w',width=1)
         self.total.pack(fill='x',pady=(6,3))
@@ -134,18 +202,24 @@ class Picker:
             return w
         self.batch=combo(['全部批次',*[n for n,_ in lab.batches]],16)
         self.category=combo(['所有分类',*LABELS],12)
-        self.state=combo(STATES,8)
-        self.state.current(1)
+        self.states={'已确认'}
+        self.tags=set()
+        self.row_tags=[]
+        self.conditions=button(bar,'已确认 ▾',self.edit_filters)
+        self.conditions.config(width=21)
+        self.conditions.pack(side='left',fill='x',expand=True,padx=(0,6))
         tools=strip(left)
         self.match=label(tools,'',color=MUTED)
         self.match.configure(width=11,anchor='w')
         self.match.pack(side='left')
-        help_icon(tools,'按住左键框选。向右拖只选完整框住的卡片，向左拖碰到边就选。松开追加勾选，Esc 取消本次框选。').pack(side='left',padx=(3,0))
+        help_icon(tools,'批量操作覆盖筛选结果的所有页，只能勾选已确认图片。筛选不会取消其他勾选。选图预设会替换全部勾选。按住左键框选。向右拖只选完整框住的卡片，向左拖碰到边就选。松开追加勾选，Esc 取消本次框选。').pack(side='left',padx=(3,0))
         self.only=tk.BooleanVar(value=False)
         self.only_box=ttk.Checkbutton(tools,text='只看已选',variable=self.only,command=self.filter)
         self.only_box.pack(side='left',padx=9)
-        self.bulk=[btn(tools,t,lambda v=v:self.bulk_select(v),side='right')
-                   for t,v in [('清空已选','clear'),('取消勾选结果','remove'),('全选筛选结果','add')]]
+        self.bulk_btn=btn(tools,'全选筛选结果',self.toggle_results,side='right')
+        self.bulk_btn.config(state='disabled')
+        self.result_count=label(tools,'',color=MUTED)
+        self.result_count.pack(side='right',padx=6)
         foot=strip(left,'bottom')
         self.prev=btn(foot,'← 上一页',lambda:self.turn(-1))
         self.paging=label(foot,'',color=MUTED)
@@ -174,7 +248,6 @@ class Picker:
         self.grid.bind('<Unmap>',self.cancel_drag)
         self.grid.bind('<FocusOut>',self.cancel_drag)
         self.save.config(state='disabled')
-
         self.root=self.grid.winfo_toplevel()
         self.bindings={seq:self.root.bind(seq,self.key_history,add='+')
                        for seq in ('<Control-z>','<Control-Z>','<Control-y>','<Control-Y>')}
@@ -310,6 +383,7 @@ class Picker:
         if not click and self.preview-self.selected:
             self.selected.update(self.preview)
             self.record()
+            self.refresh_actions()
         self.cancel_drag()
         if click and key is not None:self.toggle(key)
         return 'break'
@@ -346,45 +420,11 @@ class Picker:
         if self.timer:self.grid.after_cancel(self.timer)
         self.timer=self.grid.after(80,self.render)
 
-    def choices(self,plans):
-        self.plan_paths=dict(plans)
-        self.plan['values']=[*PRESETS,'空白方案',*([DRAFT] if self.saved else []),*plans]
-        if self.saved and self.saved not in plans.values():
-            self.new()
-            self.lab.notice('原方案文件不可用，已返回选图')
-
-    def restore_plan(self):
-        if not self.restore_pending:return
-        self.restore_pending=False
-        if self.saved or self.source_hash is not None or not self.plan_paths:return
-        try:
-            if self.last_plan.exists():
-                saved_id=read(self.last_plan)['folder']
-                key=next((k for k,p in self.plan_paths.items() if p.name==saved_id),None)
-                if not key:
-                    self.lab.ready.config(text='上次方案已移走，请在「训练数据管理」打开其他方案。')
-                    return
-            else:
-                key=next(iter(self.plan_paths))
-            folder=self.plan_paths[key]
-            info=read(folder/'计划.json')
-            active={Path(path) for _,path in self.lab.batches}
-            if active and any(Path(d['path']) not in active for d in info['sources_local']):return
-            self.plan.set(key)
-            self.open_choice(remember=False)
-        except (OSError,ValueError,KeyError,TypeError):
-            self.lab.notice('无法恢复上次方案，请在训练数据管理中重新打开')
-
     def for_retest(self,target):
-        self.restore_pending=False
-        self.new()
+        self.purpose.current(2)
+        self.purpose.event_generate('<<ComboboxSelected>>')
         self.after_save=target
         self.lab.show('准备数据')
-
-    def clear_plan(self):
-        self.lab.team_plan=None
-        self.lab.team_train_button.config(state='disabled')
-        self.lab.ready.config(text='暂无方案，请在「训练数据管理」保存并划分。',fg=MUTED)
 
     def sync(self):
         if self.saved:return
@@ -415,94 +455,132 @@ class Picker:
         self.source_hash=signatures
         self.source_rows=rows
         self.rows=rows
+        self.row_tags=[set(split_tags(r.get('tags') or '')) for _,_,r,_,_ in rows]
+        # A preset may pick an untagged copy of a sensitive photo in another batch.
+        sensitive={r['sha256'] for (_,_,r,_,_),tags in zip(rows,self.row_tags)
+                   if r['sha256'] and '敏感信息' in tags}
+        for (_,_,r,_,_),tags in zip(rows,self.row_tags):
+            if r['sha256'] in sensitive:tags.add('敏感信息')
         self.selected=self.draft
         if initial:self.preset(DEFAULT)
         self.history_controls()
         self.filter()
 
-    def new(self):
-        self.plan.set(DRAFT)
-        self.open_choice()
-
     def choose(self,event):
-        blank=self.plan.get()=='空白方案'
-        self.open_choice()
-        if blank:self.bulk_select('clear')
+        choice=self.plan.get()
+        self.cancel_drag()
+        self.sync()
+        if choice in PRESETS:
+            self.preset(choice)
+            self.filter()
+        elif choice=='清空选图':self.bulk_select('clear')
+        self.history_controls()
         self.grid.focus_set()
 
-    def open_choice(self,remember=True):
-        self.restore_pending=False
-        choice=self.plan.get()
-        folder=self.plan_paths.get(choice)
-        self.cancel_drag()
-        if folder:
+    def edit_filters(self):
+        w=tk.Toplevel(self.root,bg=WHITE,padx=16,pady=12)
+        w.title('状态与标签筛选')
+        w.transient(self.root)
+        w.bind('<Escape>',lambda e:w.destroy())
+        def group(title,choices,chosen):
+            label(w,title,True).pack(anchor='w',pady=(6,3))
+            frame=strip(w)
+            variables={}
+            for i,key in enumerate(choices):
+                variables[key]=tk.BooleanVar(w,value=key in chosen)
+                ttk.Checkbutton(frame,text=key,variable=variables[key]).grid(
+                    row=i//5,column=i%5,sticky='w',padx=(0,12),pady=2)
+            return variables
+        states=group('标注状态',STATES[1:],self.states)
+        keys=dict.fromkeys([*COMMON_TAGS,*(t for group_tags in ANNOTATION_TAGS.values() for t in group_tags)])
+        tags=group('辅助标签',keys,self.tags)
+        label(w,'每组可多选，匹配任一项即可。两组同时生效，留空表示不限。',color=MUTED).pack(anchor='w',pady=6)
+        label(w,'“敏感信息”也会匹配其他批次中内容完全相同的图片。',color=MUTED).pack(anchor='w')
+        def apply():
+            self.states={k for k,v in states.items() if v.get()}
+            self.tags={k for k,v in tags.items() if v.get()}
+            w.destroy()
+            self.filter()
+        def clear():
+            for v in (*states.values(),*tags.values()):v.set(False)
+        actions=strip(w)
+        btn(actions,'清除条件',clear)
+        btn(actions,'应用筛选',apply,True,'right')
+        btn(actions,'取消',w.destroy,side='right')
+        w.update_idletasks()
+        x=max(0,self.root.winfo_rootx()+(self.root.winfo_width()-w.winfo_reqwidth())//2)
+        y=max(0,self.root.winfo_rooty()+(self.root.winfo_height()-w.winfo_reqheight())//2)
+        w.geometry(f'+{x}+{y}')
+        w.grab_set()
+        w.focus_set()
+
+    def refresh_actions(self):
+        n=len(self.targets & self.selected)
+        total=len(self.targets)
+        self.result_count.config(text=f'跨页已选 {n} / {total} 可选')
+        self.bulk_btn.config(text='取消全选' if n and n==total else '全选筛选结果',
+                             state='normal' if total and not self.saved else 'disabled')
+        self.export_btn.config(text='正在导出…' if self.exporting else '导出已选原图 + CSV',
+                               state='normal' if self.selected and not self.saved and not self.exporting else 'disabled')
+
+    def toggle_results(self):
+        if self.targets:
+            self.bulk_select('remove' if self.targets<=self.selected else 'add')
+
+    def export_selected(self):
+        from tkinter import filedialog,messagebox
+        from threading import Thread
+        from queue import Queue
+        if not self.selected or self.saved or self.exporting:return
+        chosen=sorted(self.selected)
+        rows=[self.rows[k][2] for k in chosen]
+        hidden=len(self.selected.difference(self.filtered))
+        count=sum('敏感信息' in self.row_tags[k] for k in chosen)
+        warning=(f'将导出全部已选 {len(rows)} 张，其中 {hidden} 张在当前筛选范围外。\n'
+                 f'含“敏感信息”标签或与其相同的原图共 {count} 张。\n\n'
+                 '原图会保留定位等元数据，标签可能漏标。确认已检查并导出？')
+        if not messagebox.askyesno('确认导出原图',warning,parent=self.root,default='no',icon='warning'):return
+        target=filedialog.asksaveasfilename(parent=self.root,title='导出到新压缩包',defaultextension='.zip',
+                                            filetypes=[('ZIP 压缩包','*.zip')],confirmoverwrite=False)
+        if not target:return
+        if Path(target).suffix.lower()!='.zip':
+            messagebox.showerror('导出失败','请选择 .zip 文件名。',parent=self.root)
+            return
+        sources=list(zip([path for _,path in self.lab.batches],self.source_hash))
+        result=Queue()
+        def run():
             try:
-                data=read(folder/'计划.json')
-                snap=folder/'本轮数据划分.csv'
-                if sha(snap)!=data['snapshot_sha256']:raise ValueError('方案划分已损坏，请重新选图')
-                records=read_manifest(snap)
-                stale=any(not Path(d['path']).is_file() or sha(d['path'])!=d['sha256'] for d in data['sources_local'])
-            except (ValueError,OSError,KeyError) as exc:
-                self.new()
-                return self.lab.notice(str(exc))
-        self.clear_plan()
-        self.saved=folder
-        self.choices(self.plan_paths)
-        self.only.set(False)
-        self.batch.current(0)
-        self.category.current(0)
-        if folder:
-            self.rows=[(0,i,r,display_category(r['label']),PARTS[r['split']]) for i,r in enumerate(records)]
-            self.selected=set(range(len(records)))
-            self.state.config(values=['全部用途',*PARTS.values()])
-            self.state.current(0)
-            self.batch.pack_forget()
-            self.only_box.pack_forget()
-            for w in self.bulk:w.pack_forget()
-            self.editor.pack_forget()
-            self.frozen.pack(fill='x')
-            d=data['split_counts']
-            line=f"训练 {d['train']}    验证 {d['val']}    测试 {d['test']}"
-            if data.get('excluded_reference'):line+='  ·  排除 '+data['excluded_reference']['name'][:10]
-            self.summary.config(text=line)
-            if stale:
-                self.lab.ready.config(text='标注已变化，请在「训练数据管理」重新划分。',fg=RED)
-                self.lab.notice('标注清单已更改或移动，复测仍可使用快照。训练前请重新选图。')
-            else:
-                self.lab.team_plan=folder
-                from datetime import datetime
-                try:when=datetime.strptime(folder.name,'%Y%m%d-%H%M%S-%f').strftime('%Y-%m-%d %H:%M')
-                except ValueError:when=folder.name
-                title=data.get('name') or '已保存方案'
-                self.lab.ready.config(text=f'{title}   ·   {when}      {line}',fg=GREEN)
-                if remember:
-                    try:write(self.last_plan,dict(folder=folder.name))
-                    except OSError:self.lab.notice('本次方案已载入，无法记住下次选择')
-                self.lab.sync_models()
-            self.next.config(state='disabled' if stale else 'normal')
-            self.lab.snap_box.set(self.plan.get())
-        else:
-            self.rows=self.source_rows
-            self.selected=self.draft
-            self.state.config(values=STATES)
-            self.state.current(1)
-            self.batch.pack(before=self.category,side='left',fill='x',expand=True,padx=(0,6))
-            self.only_box.pack(side='left',padx=9)
-            for w in self.bulk:w.pack(side='right',padx=3)
-            self.frozen.pack_forget()
-            self.editor.pack(fill='x')
-            self.sync()
-            if choice in PRESETS:self.preset(choice)
-        self.history_controls()
-        self.filter()
+                export_zip(target,rows,sources)
+            except Exception as exc:
+                result.put(str(exc) or '导出失败')
+            else:result.put(None)
+        def finish():
+            if result.empty():
+                self.root.after(150,finish)
+                return
+            self.exporting=False
+            self.refresh_actions()
+            error=result.get()
+            if error:messagebox.showerror('导出失败',error,parent=self.root)
+            else:messagebox.showinfo('导出完成',f'已导出 {len(rows)} 张原图和 CSV。\n{target}',parent=self.root)
+        self.exporting=True
+        self.refresh_actions()
+        Thread(target=run).start()
+        finish()
 
     def filter(self):
         b=self.batch.current()-1
         cat=self.category.current()
-        st=self.state.current()
+        def summary(values,kind):
+            if len(values)==1:return next(iter(values))
+            return f'{len(values)} 个{kind}' if values else ''
+        title=' · '.join(filter(None,[summary(self.states,'状态'),summary(self.tags,'标签')]))
+        self.conditions.config(text=(title or '全部状态和标签')+' ▾')
         self.filtered=[k for k,(batch,i,r,name,state) in enumerate(self.rows)
                        if (b<0 or b==batch) and (not cat or name==self.category.get())
-                       and (not st or state==self.state.get()) and (not self.only.get() or k in self.selected)]
+                       and (not self.states or state in self.states)
+                       and (not self.tags or not self.tags.isdisjoint(self.row_tags[k]))
+                       and (not self.only.get() or k in self.selected)]
         self.index=0
         self.render()
 
@@ -530,6 +608,7 @@ class Picker:
         else:self.update_checks()
 
     def update_checks(self):
+        self.refresh_actions()
         for k in self.cards:self.paint_card(k)
         self.stats()
 
@@ -587,8 +666,8 @@ class Picker:
         self.paging.config(text=f'{self.index+1} / {total}')
         self.prev.config(state='normal' if self.index else 'disabled')
         self.follow.config(state='normal' if self.index<total-1 else 'disabled')
-        can=any(self.rows[i][4]=='已确认' for i in self.filtered)
-        for b in self.bulk[1:]:b.config(state='normal' if can else 'disabled')
+        self.targets={i for i in self.filtered if self.rows[i][4]=='已确认'}
+        self.refresh_actions()
         self.stats()
         if w<100 or h<90:return
         if not self.filtered:
@@ -597,7 +676,7 @@ class Picker:
             if not self.rows:
                 msg='还没有导入标注批次'
             elif self.only.get():msg='当前范围没有已选图片'
-            elif self.state.get()=='已确认':msg='当前范围没有已确认图片'
+            elif self.states=={'已确认'} and not self.tags:msg='当前范围没有已确认图片'
             else:msg='没有符合条件的图片'
             label(empty,msg,True,MUTED,11).pack(pady=9)
             if not self.rows:button(empty,'去标注页导入图片',self.lab.back,True).pack()
@@ -638,13 +717,10 @@ class Picker:
 
     def reset_filters(self):
         self.only.set(False)
-        for box in (self.batch,self.category,self.state):box.current(0)
+        self.states.clear()
+        self.tags.clear()
+        for box in (self.batch,self.category):box.current(0)
         self.filter()
-
-    def set_reference(self,folder):
-        self.reference=folder
-        self.ref_status.config(text='新方案排除 · '+read(folder/'计划.json')['name'] if folder else '新方案 · 不排除对照集')
-        self.revision+=1
 
     def selection_sources(self):
         lab=self.lab
@@ -658,40 +734,16 @@ class Picker:
             sources.append(dict(path=str(path),sha256=self.source_hash[b],count=len(ids),indices=ids))
         return sources
 
-    def prepare(self):
+    def submit_plan(self,name,spec):
+        from datetime import datetime
+        uid=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         lab=self.lab
-        if self.saved or not lab.available() or not self.selected:return
-        try:
-            parts=ratios([p.get() for p in self.portions])
-            sources=self.selection_sources()
-            if len(self.selected)<4 or len({self.rows[i][3] for i in self.selected})<2:
-                raise ValueError('至少选择 2 个类别、4 组不同的已确认图片')
-            from datetime import datetime
-            uid=datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-            name=self.name.get().strip() or (self.plan.get() if self.plan.get() in PRESETS else '方案 '+uid[:15])
-            if len(name)>36:raise ValueError('方案名请控制在 36 个字符以内')
-            folder=lab.home/'private/training-plans'/uid
-            request=lab.private/'selections'/(uid+'.json')
-            write(request,dict(name=name,ratios=parts,sources=sources,exclude_reference=str(self.reference) if self.reference else None))
-        except (OSError,ValueError) as exc:return lab.notice(str(exc))
-        target=self.after_save
-        revision=self.revision
-        settings=(self.name.get(),*[f.get() for f in self.portions])
+        folder=lab.private/'references'/uid
+        request=lab.private/'selections'/(uid+'.json')
+        write(request,dict(name=name,batch_sets=True,member=lab.author.get() if hasattr(lab,'author') else '',**spec))
         def done():
             lab.reload()
-            key=next(k for k,p in self.plan_paths.items() if p==folder)
-            if revision!=self.revision or self.saved or settings!=(self.name.get(),*[f.get() for f in self.portions]):
-                return lab.notice('方案已保存，可从「已保存方案」打开')
-            self.plan.set(key)
-            self.open_choice()
-            data=read(folder/'计划.json')
-            labels={'unreadable':'读取失败','unconfirmed':'未确认','blurred':'模糊','duplicate':'重复','benchmark_overlap':'对照集重合'}
-            reasons='、'.join(f'{labels.get(k,k)} {v}' for k,v in data['excluded_counts'].items() if v)
-            lab.notice('已保存 · '+name+('    排除 '+reasons if reasons else ''))
-            self.after_save='开始训练'
-            if not lab.team_plan or lab.active_page not in ('准备数据','模型训练','运行日志'):return
-            if target=='同批复测':lab.checked_test()
-            else:lab.show(target)
+            from lab_reference import ROLES
+            summary='、'.join(f"{title} {read(folder/role/'计划.json')['count']} 张" for (role,title),pct in zip(ROLES.items(),spec['ratios']) if pct)
+            lab.notice(f'已创建「{name}」 · {summary}')
         lab.launch([lab.home/'lab_dataset.py',request,folder],done)
-
-        if lab.busy:lab.notice('正在去重并检查相似图，完成后将显示实际划分')

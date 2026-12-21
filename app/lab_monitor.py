@@ -54,12 +54,12 @@ def plot(canvas,top,width,height,title,points,best,accuracy,live=False):
     if start!=stop:label(right,y1+14,f'{stop} 步',anchor='e')
     if not live and start<=best<=stop:label((left+right)/2,y1+14,f'最佳步 {best}',anchor='center')
 
-def gpu_samples(stop,output):
+def gpu_samples(stop,output,index):
     exe=shutil.which('nvidia-smi')
     if not exe:return
     while not stop.is_set():
         try:
-            report=subprocess.check_output([exe,'-i','0','--query-gpu=utilization.gpu,memory.used,memory.total',
+            report=subprocess.check_output([exe,'-i',str(index),'--query-gpu=utilization.gpu,memory.used,memory.total',
                 '--format=csv,noheader,nounits'],timeout=3,stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             use,used,total=map(int,report.decode().strip().split(','))
@@ -138,13 +138,21 @@ class Monitor:
                 self.labels[group+metric]=cell(i,j,'—',INK,False,anchor='e')
         divider(9)
         cell(10,0,'硬件资源',INK,True,3)
-        pair(11,'GPU 0','GPU 0')
-        pair(12,'显存','显存')
+        self.cpu_role=cell(11,0,'CPU · 训练分类层',span=3,size=9)
+        self.cpu_model=cell(12,0,'—',INK,True,3,size=10)
+        self.gpu_role=cell(13,0,'GPU · 提取特征',span=3,size=9)
+        self.gpu_model=cell(14,0,'—',INK,True,3,size=10)
+        for model in (self.cpu_model,self.gpu_model):
+            model.config(wraplength=210,justify='left')
+        pair(15,'gpu','GPU 占用')
+        pair(16,'显存','显存')
+        self.gpu_rows=[w for w in sidebar.winfo_children() if int(w.grid_info()['row'])>=13]
         def fit_sidebar(event):
-            compact=event.height<405
+            compact=event.height<540
             if compact==getattr(self,'compact',None):return
             self.compact=compact
             for child in sidebar.winfo_children():
+                if not child.winfo_manager():continue
                 gap=8 if isinstance(child,tk.Frame) else 3
                 child.grid_configure(pady=1 if compact else gap)
         sidebar.bind('<Configure>',fit_sidebar)
@@ -156,7 +164,7 @@ class Monitor:
             swatch=tk.Canvas(legend,width=18,height=12,bg=WHITE,highlightthickness=0)
             swatch.pack(side='right')
             swatch.create_line(0,6,18,6,fill=color,width=2,dash=(3,2) if word=='最佳步' else ())
-        help_icon(top,'虚线标记当前验证损失最低的一步，最终保存这一步的权重。右侧显示最新一步。GPU 0 和显存为整卡用量，无法读取时显示横线。').pack(side='left')
+        help_icon(top,'虚线标记当前验证损失最低的一步，最终保存这一步的权重。右侧显示最新一步。特征提取优先使用 CUDA，分类层在 CPU 上训练。GPU 占用和显存为整卡用量，无法读取时显示横线。').pack(side='left')
         self.canvas=tk.Canvas(self.center,bg=WHITE,highlightthickness=0,width=1,height=1)
         self.canvas.pack(fill='both',expand=True)
         self.canvas.bind('<Configure>',lambda e:self.draw())
@@ -197,14 +205,29 @@ class Monitor:
         self.labels['学习率'].config(text=str(job['lr']))
         self.labels['当前步数'].config(text=f'0 / {self.total}')
         self.gpu_stop=threading.Event();self.gpu=queue.SimpleQueue()
-        threading.Thread(target=gpu_samples,args=(self.gpu_stop,self.gpu),daemon=True).start()
+        self.cpu_role.config(text='CPU · 训练分类层')
+        self.cpu_model.config(text='正在识别…')
+        self.gpu_model.config(text='正在识别…')
+        self.gpu_role.config(text='GPU · 提取特征')
+        for widget in self.gpu_rows:widget.grid()
         self.tick()
+    def hardware(self,info):
+        self.cpu_model.config(text=info['cpu'])
+        if not info['gpu']:
+            self.cpu_role.config(text='CPU · 提取特征与训练分类层')
+            for widget in self.gpu_rows:widget.grid_remove()
+            return
+        self.gpu_model.config(text=info['gpu'])
+        index=info['index']
+        if index is not None:
+            self.gpu_role.config(text=f'GPU {index} · 提取特征')
+            threading.Thread(target=gpu_samples,args=(self.gpu_stop,self.gpu,index),daemon=True).start()
     def tick(self):
         self.timer=None
         if not self.active:return
         while not self.gpu.empty():
             use,mem=self.gpu.get()
-            self.labels['GPU 0'].config(text=use)
+            self.labels['gpu'].config(text=use)
             self.labels['显存'].config(text=mem)
         self.elapsed()
         self.timer=self.page.after(500,self.tick)
@@ -222,6 +245,7 @@ class Monitor:
     def event(self,d):
         self.stage=d['stage']
         if self.stage==0:
+            if d.get('hardware'):self.hardware(d['hardware'])
             self.ocr=d['ocr']
             self.counts[1]=(0,d['total'])
             if self.ocr:self.counts[2]=(0,d['total'])

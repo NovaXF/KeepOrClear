@@ -315,6 +315,7 @@ class Organizer:
                     self.guarded(lambda:self.open_manifests(paths))
                 center=ModelCenter(self.root,source,use_result,team=key=='团队',
                                    batches=self.dataset_options,back=lambda:self.switch_section('标注'))
+                center.open_batch=self.open_shared_batch
                 center.context=context
                 self.centers[key]=center
         self.root.focus_set()
@@ -397,6 +398,8 @@ class Organizer:
             rows.extend(batch)
             sources.extend([path]*len(batch))
             name = path.parent.name if path.stem=='manifest' else f'{path.parent.name} / {path.stem}'
+            if path.parent.parent.name=='annotation-batches' and (path.parent/'batch.json').is_file():
+                name='共享 · '+json.loads((path.parent/'batch.json').read_text(encoding='utf8'))['name']
             label, index = name, 2
             while label==ALL_BATCHES or label in options:
                 label = f'{name} ({index})'
@@ -415,6 +418,15 @@ class Organizer:
         if self.visible:self.show(self.visible[0])
         else:self.clear_inspector()
         return True
+
+    def open_shared_batch(self,source):
+        source=Path(source).resolve()
+        if not self.guarded(lambda:self.open_manifests([*self.manifest_ranges,source])):return
+        self.switch_section('标注')
+        self.dataset.set(next(k for k,v in self.dataset_options.items() if v==source))
+        self.clear_filters()
+        self.manual_basis=False
+        self.start_annotation_queue(None)
 
     def import_folder(self):
         folder=filedialog.askdirectory(title='选择要读取的照片目录')

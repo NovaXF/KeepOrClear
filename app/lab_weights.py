@@ -161,8 +161,25 @@ class WeightLibrary:
         self.star=act(foot,'收藏',self.favorite)
         self.locate=act(foot,'定位文件',self.reveal)
         self.share=act(foot,'共享到 GitHub',self.publish)
-        self.remove=act(foot,'移除本机副本',self.discard,right=True)
-        act(foot,'回收目录',self.trash,right=True)
+        from lab_run_bin import delete, local_keys, restore_dialog
+        self.remove=ttk.Menubutton(foot,text='移除')
+        self.remove.pack(side='right',padx=3)
+        def choices():
+            menu.delete(0,'end')
+            menu.add_command(label='仅移除本机副本…',command=self.discard)
+            keys=local_keys(lab,self.key())
+            if len(keys)==1:
+                menu.add_command(label='删除整个实验…',command=lambda:delete(lab,keys[0]))
+            elif keys:
+                menu.add_command(label='多条训练记录，请到模型对比中选择',state='disabled')
+        menu=tk.Menu(self.remove,tearoff=False,postcommand=choices)
+        self.remove.configure(menu=menu)
+        trash=ttk.Menubutton(foot,text='回收站')
+        trash.pack(side='right',padx=3)
+        options=tk.Menu(trash,tearoff=False)
+        options.add_command(label='实验回收站',command=lambda:restore_dialog(lab))
+        options.add_command(label='打开回收目录',command=self.trash)
+        trash.configure(menu=options)
         self.detail=tk.Label(p,bg=TINT,fg=INK,padx=12,pady=10,anchor='w',justify='left',wraplength=740)
         self.detail.pack(side='bottom',fill='x',pady=6)
         frame=bar();frame.pack_configure(fill='both',expand=True)
@@ -300,7 +317,7 @@ class WeightLibrary:
         title=next(t for t,k in self.lab.eval_options.items() if k==h)
         if mode=='train':
             self.lab.parent_box.set(title)
-            self.lab.show('开始训练' if self.lab.team_plan else '准备数据')
+            self.lab.show('开始训练')
         else:
             self.lab.target_box.set(title)
             self.lab.base_box.current(0)
