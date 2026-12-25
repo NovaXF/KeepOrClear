@@ -26,7 +26,7 @@ COMMON_TAGS = ('语录','敏感信息','重要凭证','模糊误拍')
 DISPLAY_NAMES = {'游戏与娱乐':'游戏和动漫','学习与笔记':'文档与记录','电子与电路':'工程与技术',
                  '文字与资讯':'文字与资讯','订单与交易':'购物与交易'}
 ANNOTATION_TAGS = {
-    '课程学习': ('教材与课件', '题目', '笔记'),
+    '课程学习': ('学习资料', '习题'),
     '学习与笔记': ('草稿字条', '表格', '通知与说明', '个人记录'),
     '电子与电路': ('电路硬件', '技术图纸', '代码', '仪器设备'),
     '聊天记录': ('私聊', '群聊', 'AI聊天', '通知消息'),
@@ -42,7 +42,7 @@ ANNOTATION_TAGS = {
 }
 
 CATEGORY_NOTES = {
-    '课程学习': '课本正文、讲义和各科课件选「教材与课件」，含电路图的课件也算。试题和作业选「题目」，课堂笔记选「笔记」。',
+    '课程学习': '教材、课件（含电路图）、板书、笔记、知识总结和看不出具体题目的推导选「学习资料」。能辨认出具体问题的例题、作业、试题及解析选「习题」。同时有独立知识讲解和习题可双选。按画面内容判断，无需猜测来源。',
     '学习与笔记': '私人字条选「草稿字条」。成绩、绩点、测试结果、便签和个人查询结果选「个人记录」。整张课表选「表格」，比赛规则、通知和集训要求选「通知与说明」。',
     '电子与电路': '硬件、工程图纸、项目代码和仪器。赛道设计选技术图纸，实拍场地全景归生活与其他，课件习题归课程学习。',
     '聊天记录': '好友或加群申请选「通知消息」。AI 助手问答选「AI聊天」，剧情长文选「文字与资讯 → 文章」。',
@@ -118,6 +118,41 @@ TAG_ALIASES = {'备忘记录':'个人记录','课件讲义':'教材与课件','�
 TAG_PARTS = re.compile(r'([；;，,\n]+)')
 
 
+COURSE_ALIASES = {'课件讲义': '学习资料', '教材与课件': '学习资料', '笔记': '学习资料', '题目': '习题'}
+
+
+def course_tags(label, value):
+    if annotation_category(label) != '课程学习' or not value:
+        return value
+    parts = re.split(r'[；;，,\n]+', value)
+    if not any(t.strip() in COURSE_ALIASES for t in parts):
+        return value
+    return '；'.join(dict.fromkeys(COURSE_ALIASES.get(t.strip(), t.strip()) for t in parts if t.strip()))
+
+
+def backup_legacy_course_tags(path):
+    # Back up the original bytes once, only when replacing a legacy manifest.
+    backup = path.with_name(path.name + '.before-course-tags.bak')
+    if not path.is_file() or backup.exists():
+        return
+    # Avoid parsing large, already migrated CSVs on every autosave.
+    data = path.read_bytes()
+    if '课程学习'.encode() not in data or not any(t.encode() in data for t in COURSE_ALIASES):
+        return
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            value = row.get('tags', '')
+            if course_tags(row.get('label'), value) != value:
+                with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                    temp_backup = Path(tmp.name)
+                try:
+                    temp_backup.write_bytes(data)
+                    temp_backup.rename(backup)
+                finally:
+                    temp_backup.unlink(missing_ok=True)
+                break
+
+
 def annotation_tag_text(value):
     # Keep separators, whitespace and free-form phrases intact.
     def canonical(part):
@@ -142,6 +177,15 @@ def tag_comparison(row, category=None, tags=None):
         if annotation_category(result['category']) != scope:
             return None
         scores = {TAG_ALIASES.get(tag,tag):score for tag,score in result['scores'].items()}
+        if scope == '课程学习':
+            # Any legacy source above its own threshold counts as a match.
+            scores = {}
+            matched = set()
+            for raw, score in result['scores'].items():
+                tag = COURSE_ALIASES.get(raw, raw)
+                scores[tag] = max(scores.get(tag, score), score)
+                if score >= result.get('thresholds', {}).get(raw, result['threshold']):
+                    matched.add(tag)
         if scope == '社交动态':
             rename = {'日常':'日常生活', '热点':'热点时事'}
             scores = {rename.get(tag,tag):value for tag,value in scores.items()}
@@ -151,11 +195,13 @@ def tag_comparison(row, category=None, tags=None):
             return None
         threshold = result['threshold']
         predicted = tuple(tag for tag, score in scores.items() if score >= threshold)
+        if scope == '课程学习':
+            predicted = tuple(tag for tag in scores if tag in matched)
         if scope == '游戏与娱乐' and len(predicted)>1:
             # Keep manual combinations possible. Suggest a single form, or abstain on close calls.
             ranking = sorted(predicted, key=scores.get, reverse=True)
             predicted = (ranking[0],) if scores[ranking[0]]-scores[ranking[1]]>=.05 else ()
-        human = tuple(tag for tag in split_tags(row['tags'] if tags is None else tags) if tag in scores)
+        human = tuple(tag for tag in split_tags(course_tags(scope, row['tags'] if tags is None else tags)) if tag in scores)
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
     missing = tuple(tag for tag in human if tag not in predicted)
@@ -228,6 +274,7 @@ def read_manifest(path):
         rows = [{field:row.get(field,'') or '' for field in FIELDS} for row in reader]
     manifest = Path(path).resolve()
     for row in rows:
+        row['tags'] = course_tags(row['label'], row['tags'])
         check_photo_path(row['path'])
         if row['path'].startswith('@dataset/'):
             row['path'] = archived_image(manifest, row['path'][len('@dataset/'):])
@@ -259,6 +306,7 @@ def save_manifest(path, rows):
             writer.writeheader()
             for row in rows:
                 saved = row.copy()
+                saved['tags'] = course_tags(row.get('label'), row.get('tags', ''))
                 if row['path']:
                     check_photo_path(row['path'])
                     image = Path(row['path']).resolve()
@@ -269,6 +317,7 @@ def save_manifest(path, rows):
                         if len(reference.parts) >= 2 and re.fullmatch(r'训练集\d+.*', reference.parts[0]):
                             saved['path'] = '@dataset/' + reference.as_posix()
                 writer.writerow(saved)
+        backup_legacy_course_tags(path)
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)

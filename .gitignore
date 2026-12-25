@@ -23,3 +23,4 @@ team-results/
 
 # Only explicitly published small heads belong in this directory.
 !/team-weights/*.pt
+*.csv.before-course-tags.bak

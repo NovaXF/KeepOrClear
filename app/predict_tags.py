@@ -19,9 +19,8 @@ IMAGENET_THRESHOLD = 0.35
 # Text that relies on knowing the meaning or intent of a screenshot stays manual.
 PROMPTS = {
     '草稿字条': ('a short handwritten message on a scrap of paper', 'rough calculations and doodles on loose scratch paper'),
-    '教材与课件': ('a classroom lecture slide or projected presentation', 'a printed lecture handout', 'a photograph of a printed textbook page explaining a course topic', 'a lecture slide explaining an electronic circuit'),
-    '题目': ('a school worksheet or exam question', 'a screenshot of an online quiz or multiple choice question'),
-    '笔记': ('a page of handwritten class notes or homework solutions', 'digital study notes with handwriting and annotations'),
+    '学习资料': ('a classroom lecture slide explaining a concept', 'a printed lecture handout', 'a printed textbook page explaining a course topic', 'a lecture slide explaining an electronic circuit', 'a page of handwritten or digital study notes', 'a classroom blackboard with formulas and diagrams'),
+    '习题': ('a school worksheet or exam question', 'a screenshot of an online quiz or multiple choice question', 'a worked example with a problem statement and solution'),
     '表格': ('a spreadsheet with rows and columns', 'a registration questionnaire or form'),
     '通知与说明': ('an official notice or announcement', 'a document listing competition rules, task requirements or acceptance criteria',),
     '个人记录': ('a mobile notes app showing a personal memo or reminder', 'a personality test result with type description and scores', 'a personal grade report or course lookup result',),

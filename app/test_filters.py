@@ -93,7 +93,7 @@ class FilterTests(unittest.TestCase):
                 self.assertEqual(list(app.tag_vars),['草稿字条','表格','通知与说明','个人记录'])
                 self.assertIn('私人字条',app.category_note.cget('text'))
                 app.label.set('课程学习')
-                self.assertEqual(list(app.tag_vars),['教材与课件','题目','笔记'])
+                self.assertEqual(list(app.tag_vars),['学习资料','习题'])
                 self.assertIn('电路图',app.category_note.cget('text'))
                 app.label.set('文档与记录')
                 self.assertEqual(app.draft(),app.saved_draft())
