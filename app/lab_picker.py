@@ -59,7 +59,7 @@ def export_zip(target,rows,sources):
     verify()
     table=io.StringIO(newline='')
     writer=csv.writer(table)
-    writer.writerow(['path','label','sha256'])
+    writer.writerow(['path','label','sha256','tags'])
     with tempfile.NamedTemporaryFile(dir=target.parent,delete=False) as tmp:
         partial=Path(tmp.name)
     try:
@@ -74,7 +74,7 @@ def export_zip(target,rows,sources):
                         out.write(chunk)
                 if digest.hexdigest()!=row['sha256']:
                     raise ValueError('原图已变化，请重新检查标注。')
-                writer.writerow([name,row['label'],row['sha256']])
+                writer.writerow([name,row['label'],row['sha256'],row.get('tags') or ''])
             archive.writestr('labels.csv',table.getvalue().encode('utf-8-sig'))
         verify()
         if target.exists():raise ValueError('文件已存在，请使用新文件名。')
@@ -536,7 +536,9 @@ class Picker:
         rows=[self.rows[k][2] for k in chosen]
         hidden=len(self.selected.difference(self.filtered))
         count=sum('敏感信息' in self.row_tags[k] for k in chosen)
+        tagged=sum(bool(split_tags(r.get('tags') or '')) for r in rows)
         warning=(f'将导出全部已选 {len(rows)} 张，其中 {hidden} 张在当前筛选范围外。\n'
+                 f'CSV 包含主分类和辅助标签，其中 {tagged} 张有辅助标签（含自定义文字）。\n'
                  f'含“敏感信息”标签或与其相同的原图共 {count} 张。\n\n'
                  '原图会保留定位等元数据，标签可能漏标。确认已检查并导出？')
         if not messagebox.askyesno('确认导出原图',warning,parent=self.root,default='no',icon='warning'):return
@@ -562,7 +564,7 @@ class Picker:
             self.refresh_actions()
             error=result.get()
             if error:messagebox.showerror('导出失败',error,parent=self.root)
-            else:messagebox.showinfo('导出完成',f'已导出 {len(rows)} 张原图和 CSV。\n{target}',parent=self.root)
+            else:messagebox.showinfo('导出完成',f'已导出 {len(rows)} 张原图和 CSV，其中 {tagged} 张有辅助标签。\n{target}',parent=self.root)
         self.exporting=True
         self.refresh_actions()
         Thread(target=run).start()
